@@ -14,7 +14,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -34,7 +34,6 @@ type YookassaGateway struct {
 //
 //	shop_id     — YooKassa shop ID
 //	secret_key  — YooKassa secret key (live_ / test_)
-//	enabled     — "1" / "0"
 func NewYookassa(settings map[string]string) paygate.PaymentGateway {
 	g := &YookassaGateway{}
 	if settings != nil {
@@ -49,7 +48,7 @@ func (g *YookassaGateway) Name() string { return "yookassa" }
 // yookassaAPIBase is overridable for tests.
 var yookassaAPIBase = "https://api.yookassa.ru"
 
-// so use a random v4 UUID.
+// yookassaIdempotenceKey returns a random v4 UUID.
 func yookassaIdempotenceKey() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -80,7 +79,7 @@ func (g *YookassaGateway) yookassaCall(ctx context.Context, method, path string,
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotence-Key", yookassaIdempotenceKey())
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("yookassa: http: %w", err)
 	}
@@ -106,7 +105,7 @@ func (g *YookassaGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("yookassa: amount must be positive")
 	}
-	if order.Currency != "RUB" {
+	if !strings.EqualFold(order.Currency, "RUB") {
 		return "", fmt.Errorf("yookassa: currency is not supported")
 	}
 	returnURL := order.RedirectURL
@@ -129,8 +128,8 @@ func (g *YookassaGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	}
 	// JSON strings with two decimal places.
 	payload.Amount.Value = order.Amount.StringFixed(2)
-	payload.Amount.Currency = order.Currency
-	payload.Description = order.Description
+	payload.Amount.Currency = "RUB"
+	payload.Description = clip(order.Description, 128)
 	payload.Confirmation.Type = "redirect"
 	payload.Confirmation.ReturnURL = returnURL
 	payload.Capture = true
@@ -181,7 +180,7 @@ type yookassaRefund struct {
 
 // HandleWebhook parses the YooKassa notification JSON ({type, event, object})
 // and confirms it by re-fetching the object from the API — the same
-// event paygate.succeeded → succeeded, paygate.canceled → failed,
+// event payment.succeeded → succeeded, payment.canceled → failed,
 // refund.succeeded → refunded.
 func (g *YookassaGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.shopID == "" || g.secretKey == "" {
@@ -205,13 +204,13 @@ func (g *YookassaGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 			return paygate.OrderResult{}, err
 		}
 		orderID := confirmed.Metadata["order_id"]
-		if orderID == "" {
-			orderID = refund.Metadata["order_id"]
-		}
 		if orderID == "" && confirmed.PaymentID != "" {
 			if p, perr := g.yookassaGetPayment(ctx, confirmed.PaymentID); perr == nil {
 				orderID = p.Metadata["order_id"]
 			}
+		}
+		if orderID == "" {
+			return paygate.OrderResult{}, fmt.Errorf("yookassa: refund %s has no order id: %w", confirmed.ID, paygate.ErrIgnored)
 		}
 		status := paygate.StatusPending
 		if note.Event == "refund.succeeded" && confirmed.Status == "succeeded" {
@@ -243,9 +242,10 @@ func (g *YookassaGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 	case "canceled":
 		status = paygate.StatusFailed
 	}
+	// Only the fetched object counts; the notification is not signed.
 	orderID := confirmed.Metadata["order_id"]
 	if orderID == "" {
-		orderID = pmt.Metadata["order_id"]
+		return paygate.OrderResult{}, fmt.Errorf("yookassa: payment %s has no order id: %w", confirmed.ID, paygate.ErrIgnored)
 	}
 	return paygate.OrderResult{
 		OrderID:       orderID,
@@ -272,9 +272,8 @@ func (g *YookassaGateway) yookassaGetRefund(ctx context.Context, refundID string
 	return &r, nil
 }
 
-// in YooKassaController — implemented per YooKassa's documented API:
-// POST /v3/refunds {payment_id, amount: {value, currency}, description} with
-// Basic auth and an Idempotence-Key.
+// Refund issues a refund: POST /v3/refunds {payment_id, amount, description}. A
+// zero amount refunds order.Amount.
 func (g *YookassaGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.shopID == "" || g.secretKey == "" {
 		return fmt.Errorf("yookassa: shop_id and secret_key required")

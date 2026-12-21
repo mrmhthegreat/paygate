@@ -20,26 +20,30 @@
 //
 // # Dynamic by design
 //
-// Gateways self-register in a package-level registry (DefaultRegistry), and
-// every adapter can be rebuilt at runtime from a plain map[string]string of
-// settings via its Factory. New gateways — including ones you write yourself —
-// appear in the host application without any code changes on the host side:
+// Gateways register themselves on import, and New builds a configured one at
+// runtime from a plain map[string]string:
 //
-//	import "github.com/paygate-go/paygate"
-//	import _ "github.com/paygate-go/paygate/gateways" // side-effect: registers 31 drivers
+//	import "github.com/mrmhthegreat/paygate"
+//	import _ "github.com/mrmhthegreat/paygate/gateways" // registers 31 drivers
 //
-//	gw, ok := paygate.DefaultRegistry().Get("vivawallet")
-//	fields := paygate.FieldsOf(gw) // render your settings UI from this
-//	url, err := factory(settings).CreateCheckout(ctx, order)
+//	gw, err := paygate.New("stripe", settings)
+//	url, err := gw.CreateCheckout(ctx, order)
+//	paygate.Redirect(w, r, url)
 //
-// To use the package in your own project, copy the directory (or vendor it)
-// and adjust the module path in go.mod to your repository — see README.md.
+// Mount Handler(gw, onResult) at your webhook URL to receive verified
+// results.
 package paygate
+
+//go:generate go run ./internal/gendocs
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/shopspring/decimal"
@@ -63,6 +67,9 @@ type Order struct {
 	// hosted checkout can prefill them.
 	CustomerEmail string
 	CustomerName  string
+	// CustomerPhone is optional, but some providers (Easebuzz, toyyibPay)
+	// reject a checkout without it.
+	CustomerPhone string
 	// RedirectURL is where the provider should send the customer after
 	// completing payment (success/return URL).
 	RedirectURL string
@@ -78,7 +85,9 @@ type Order struct {
 // OrderResult is the unified webhook outcome returned by every gateway
 // adapter.
 type OrderResult struct {
-	// OrderID matches Order.OrderID, letting the host look up its row.
+	// OrderID matches Order.OrderID, letting the host look up its row. Stripe
+	// can leave it empty for payments not created by paygate; match those by
+	// TransactionID or skip them.
 	OrderID string
 	// PaymentStatus is one of the Status* constants.
 	PaymentStatus string
@@ -95,6 +104,39 @@ const (
 	StatusSucceeded = "succeeded"
 	StatusFailed    = "failed"
 	StatusRefunded  = "refunded"
+)
+
+// CanTransition reports whether a stored order status should be replaced by
+// a newly received one. Providers deliver events late, twice and out of order;
+// this keeps a stale "pending" or "failed" from undoing a payment. Use an
+// empty string for an order without a status.
+func CanTransition(from, to string) bool {
+	if from == to {
+		return false
+	}
+	switch from {
+	case "", StatusPending:
+		return true
+	case StatusFailed: // the customer may retry the same checkout
+		return to == StatusSucceeded || to == StatusRefunded
+	case StatusSucceeded:
+		return to == StatusRefunded
+	}
+	return false
+}
+
+// Errors to test for with errors.Is.
+var (
+	// ErrUnknownGateway means no driver is registered under that name.
+	ErrUnknownGateway = errors.New("paygate: unknown gateway")
+	// ErrMissingSettings means a required setting is empty.
+	ErrMissingSettings = errors.New("paygate: missing settings")
+	// ErrRefundNotSupported means the provider has no refund API; issue the
+	// refund from its dashboard.
+	ErrRefundNotSupported = errors.New("paygate: refund not supported")
+	// ErrIgnored is returned by HandleWebhook for a genuine notification that
+	// concerns no order. Answer 200 and do nothing.
+	ErrIgnored = errors.New("paygate: event ignored")
 )
 
 // PaymentGateway is the shared contract every provider adapter implements.
@@ -131,6 +173,9 @@ type Field struct {
 	Label string
 	// Secret marks values that must be masked in UIs and never logged.
 	Secret bool
+	// Required marks settings CreateCheckout cannot work without. New checks
+	// them.
+	Required bool
 }
 
 // FieldProvider is implemented by gateways that declare their settings
@@ -140,15 +185,14 @@ type FieldProvider interface {
 	Fields() []Field
 }
 
-// FieldsOf returns the gateway's declared fields, or nil when the gateway
-// does not implement FieldProvider. The result is already sorted by name so
-// hosts can render it directly.
+// FieldsOf returns the gateway's declared fields sorted by name, or nil when
+// the gateway does not implement FieldProvider.
 func FieldsOf(g PaymentGateway) []Field {
 	fp, ok := g.(FieldProvider)
 	if !ok {
 		return nil
 	}
-	fields := fp.Fields()
+	fields := append([]Field(nil), fp.Fields()...)
 	sort.Slice(fields, func(i, j int) bool { return fields[i].Name < fields[j].Name })
 	return fields
 }
@@ -237,4 +281,67 @@ func LookupFactory(name string) (Factory, bool) {
 	defer factoryMu.RUnlock()
 	f, ok := factories[name]
 	return f, ok
+}
+
+// New builds the named gateway from settings. It returns ErrUnknownGateway
+// when no such driver is registered (usually a missing import of the gateways
+// package) and ErrMissingSettings, naming the fields, when a required setting
+// is empty.
+func New(name string, settings map[string]string) (PaymentGateway, error) {
+	f, ok := LookupFactory(name)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownGateway, name)
+	}
+	clean := make(map[string]string, len(settings))
+	for k, v := range settings {
+		clean[k] = strings.TrimSpace(v) // pasted keys often carry a newline
+	}
+	if m, ok := clean["mode"]; ok {
+		mode, err := normalizeMode(m)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		clean["mode"] = mode
+	}
+	g := f(clean)
+	var missing []string
+	for _, field := range FieldsOf(g) {
+		if field.Required && clean[field.Name] == "" {
+			missing = append(missing, field.Name)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("%w for %s: %s", ErrMissingSettings, name, strings.Join(missing, ", "))
+	}
+	return g, nil
+}
+
+// normalizeMode maps the usual spellings to "live" and "sandbox". A typo must
+// not silently pick an environment, as that could charge real cards.
+func normalizeMode(mode string) (string, error) {
+	switch m := strings.ToLower(mode); m {
+	case "", "live", "sandbox", "demo":
+		return m, nil
+	case "production", "prod":
+		return "live", nil
+	case "test", "testing", "staging", "development":
+		return "sandbox", nil
+	}
+	return "", fmt.Errorf("paygate: unknown mode %q, want live or sandbox", mode)
+}
+
+// SettingsFromEnv collects a gateway's settings from environment variables
+// named PAYGATE_<GATEWAY>_<FIELD>, for example PAYGATE_STRIPE_SECRET_KEY.
+func SettingsFromEnv(name string) map[string]string {
+	settings := map[string]string{}
+	f, ok := LookupFactory(name)
+	if !ok {
+		return settings
+	}
+	for _, field := range FieldsOf(f(nil)) {
+		if v := os.Getenv("PAYGATE_" + strings.ToUpper(name+"_"+field.Name)); v != "" {
+			settings[field.Name] = v
+		}
+	}
+	return settings
 }

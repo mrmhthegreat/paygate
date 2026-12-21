@@ -3,6 +3,7 @@ package gateways
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -14,7 +15,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -32,16 +33,13 @@ type OzowGateway struct {
 	mode       string // "sandbox" or "live"
 }
 
-// New constructs an OzowGateway from the merchant's stored settings.
+// NewOzow constructs an OzowGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
 //	site_code    — Ozow site code
 //	private_key  — Ozow private key (signs the payment request hash)
 //	api_key      — Ozow API key
-//
-//
-//	enabled      — "1" / "0"
 func NewOzow(settings map[string]string) paygate.PaymentGateway {
 	g := &OzowGateway{mode: "sandbox"}
 	if settings != nil {
@@ -57,8 +55,7 @@ func NewOzow(settings map[string]string) paygate.PaymentGateway {
 
 func (g *OzowGateway) Name() string { return "ozow" }
 
-// https://api.ozow.com/postpaymentrequest for both modes. Overridable for
-// tests.
+// ozowAPIBase serves both modes (isTest decides). Overridable for tests.
 var ozowAPIBase = "https://api.ozow.com"
 
 // CreateCheckout builds the signed payment request, POSTs it to Ozow and
@@ -68,10 +65,8 @@ var ozowAPIBase = "https://api.ozow.com"
 //
 //	inputString = siteCode + countryCode + currencyCode + amount +
 //	              transactionReference + bankReference + cancelUrl +
-//	              errorUrl + successUrl + successUrl + isTest + privateKey
+//	              errorUrl + successUrl + notifyUrl + isTest + privateKey
 //	hashCheck   = sha512( strtolower(inputString) )   (hex)
-//
-// notifyUrl = successUrl in the POST body.)
 func (g *OzowGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.siteCode == "" || g.privateKey == "" || g.apiKey == "" {
 		return "", fmt.Errorf("ozow: site_code, private_key, and api_key required")
@@ -80,8 +75,9 @@ func (g *OzowGateway) CreateCheckout(ctx context.Context, order paygate.Order) (
 		return "", fmt.Errorf("ozow: amount must be positive")
 	}
 	if order.RedirectURL == "" {
-		return "", fmt.Errorf("ozow: return_url required")
+		return "", fmt.Errorf("ozow: redirect_url required")
 	}
+	notifyURL := firstNonEmpty(order.WebhookURL, order.RedirectURL)
 
 	countryCode := "ZA" // country code is fixed to ZA
 	currencyCode := order.Currency
@@ -107,7 +103,7 @@ func (g *OzowGateway) CreateCheckout(ctx context.Context, order paygate.Order) (
 
 	inputString := g.siteCode + countryCode + currencyCode + formattedAmount +
 		transactionReference + bankReference + cancelURL + errorURL +
-		successURL + successURL + isTestStr + g.privateKey
+		successURL + notifyURL + isTestStr + g.privateKey
 	sum := sha512.Sum512([]byte(strings.ToLower(inputString)))
 	hashCheck := hex.EncodeToString(sum[:])
 
@@ -121,7 +117,7 @@ func (g *OzowGateway) CreateCheckout(ctx context.Context, order paygate.Order) (
 		"cancelUrl":            cancelURL,
 		"errorUrl":             errorURL,
 		"successUrl":           successURL,
-		"notifyUrl":            successURL,
+		"notifyUrl":            notifyURL,
 		"isTest":               isTest,
 		"hashCheck":            hashCheck,
 	}
@@ -138,7 +134,7 @@ func (g *OzowGateway) CreateCheckout(ctx context.Context, order paygate.Order) (
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("ApiKey", g.apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return "", fmt.Errorf("ozow: http: %w", err)
 	}
@@ -166,50 +162,56 @@ func (g *OzowGateway) CreateCheckout(ctx context.Context, order paygate.Order) (
 	return "", fmt.Errorf("ozow: payment URL missing in response (HTTP %s)", resp.Status)
 }
 
-// HandleWebhook parses the Ozow callback (the redirect back to the
-// success/cancel/error URL with Ozow's query parameters) and normalizes
-// status == "success" AND
-// Status == "Complete" → succeeded, anything else → failed.
-//
-// no verifyHash() in the provider's flow — it relies on the Status
-// parameters), so this adapter matches that behaviour.
+// ozowResponseHash signs the notification fields in Ozow's documented order.
+func ozowResponseHash(vals url.Values, privateKey string) string {
+	var b strings.Builder
+	for _, k := range []string{
+		"SiteCode", "TransactionId", "TransactionReference", "Amount", "Status",
+		"Optional1", "Optional2", "Optional3", "Optional4", "Optional5",
+		"CurrencyCode", "IsTest", "StatusMessage",
+	} {
+		b.WriteString(vals.Get(k))
+	}
+	b.WriteString(privateKey)
+	sum := sha512.Sum512([]byte(strings.ToLower(b.String())))
+	return hex.EncodeToString(sum[:])
+}
+
+// HandleWebhook verifies the Hash field of Ozow's notification and maps its
+// Status.
 func (g *OzowGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
+	if g.privateKey == "" {
+		return paygate.OrderResult{}, fmt.Errorf("ozow: private_key not configured")
+	}
 	vals, err := url.ParseQuery(string(payload))
 	if err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("ozow: invalid callback payload: %w", err)
 	}
+	// Ozow drops leading zeros from the hash.
+	got := strings.TrimLeft(strings.ToLower(vals.Get("Hash")), "0")
+	want := strings.TrimLeft(ozowResponseHash(vals, g.privateKey), "0")
+	if !hmac.Equal([]byte(got), []byte(want)) {
+		return paygate.OrderResult{}, fmt.Errorf("ozow: response hash missing or wrong")
+	}
 
-	// Ozow posts "Status" (Complete/Successful/Failed/Abandoned/Cancelled);
-	// our own route also carries a lowercase "status" (success/failed/cancel).
-	ozowStatus := vals.Get("Status")
-	routeStatus := vals.Get("status")
-	succeeded := (ozowStatus == "Complete" || ozowStatus == "Successful") &&
-		routeStatus != "failed" && routeStatus != "cancel"
-
-	status := paygate.StatusFailed
-	if succeeded {
+	status := paygate.StatusPending // Pending, PendingInvestigation
+	switch vals.Get("Status") {
+	case "Complete":
 		status = paygate.StatusSucceeded
-	}
-
-	transactionID := vals.Get("TransactionId")
-	if transactionID == "" {
-		transactionID = vals.Get("transactionId")
-	}
-	orderID := vals.Get("TransactionReference") // our order id, round-tripped
-	if orderID == "" {
-		orderID = vals.Get("order_id")
+	case "Cancelled", "Error", "Abandoned":
+		status = paygate.StatusFailed
 	}
 	return paygate.OrderResult{
-		OrderID:       orderID,
+		OrderID:       vals.Get("TransactionReference"),
 		PaymentStatus: status,
-		TransactionID: transactionID,
+		TransactionID: vals.Get("TransactionId"),
 		RawResponse:   payload,
 	}, nil
 }
 
-// public refund REST API (refunds are done from the merchant dashboard).
+// Refund is not implemented: refunds are made from the Ozow dashboard.
 func (g *OzowGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("ozow: refunds not supported")
+	return refundUnsupported("ozow")
 }
 
 func init() {

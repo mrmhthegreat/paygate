@@ -3,7 +3,7 @@ package gateways
 import (
 	"testing"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // TestAllBuiltinsRegistered guards the built-in driver set: every adapter

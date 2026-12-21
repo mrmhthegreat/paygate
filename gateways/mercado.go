@@ -11,7 +11,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -23,24 +23,18 @@ import (
 // MercadoGateway implements paygate.PaymentGateway for Mercado Pago.
 type MercadoGateway struct {
 	accessToken string // APP_USR-... / TEST-... bearer token
-	publicKey   string // APP_USR-... public key (client-side widgets)
 	mode        string // "sandbox" or "live"
 }
 
-// New constructs a MercadoGateway from the merchant's stored settings.
+// NewMercado constructs a MercadoGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
 //	access_token — Mercado Pago access token (APP_USR-...)
-//	public_key   — Mercado Pago public key (APP_USR-...)
-//
-//
-//	enabled      — "1" / "0"
 func NewMercado(settings map[string]string) paygate.PaymentGateway {
 	g := &MercadoGateway{mode: "sandbox"}
 	if settings != nil {
 		g.accessToken = settings["access_token"]
-		g.publicKey = settings["public_key"]
 		if m := settings["mode"]; m == "sandbox" || m == "live" {
 			g.mode = m
 		}
@@ -50,7 +44,7 @@ func NewMercado(settings map[string]string) paygate.PaymentGateway {
 
 func (g *MercadoGateway) Name() string { return "mercado" }
 
-// Overridable for tests.
+// mercadoAPIBase is overridable for tests.
 var mercadoAPIBase = "https://api.mercadopago.com"
 
 // mercadoCall performs one Bearer-token JSON REST call against the
@@ -70,9 +64,10 @@ func (g *MercadoGateway) mercadoCall(ctx context.Context, method, path string, b
 	req.Header.Set("Authorization", "Bearer "+g.accessToken)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Idempotency-Key", randomHex(16)) // refunds require it
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("mercado: http: %w", err)
 	}
@@ -116,27 +111,25 @@ func (g *MercadoGateway) CreateCheckout(ctx context.Context, order paygate.Order
 		return "", fmt.Errorf("mercado: currency required")
 	}
 
-	unitPrice, _ := order.Amount.Float64()
-
-	// all back_urls pointing at our return URL, auto_return "all".
-	// are inert and omitted here.)
 	preference := map[string]any{
 		"items": []any{map[string]any{
 			"title":       mercadoItemTitle(order),
 			"quantity":    1,
-			"unit_price":  unitPrice,
+			"unit_price":  jsonAmount(order.Amount),
 			"currency_id": order.Currency,
 		}},
-		"back_urls": map[string]any{
-			"success": order.RedirectURL,
-			"failure": order.RedirectURL,
-			"pending": order.RedirectURL,
-		},
-		"auto_return": "all",
 		"payer": map[string]any{
 			"name":  order.CustomerName,
 			"email": order.CustomerEmail,
 		},
+	}
+	if order.RedirectURL != "" {
+		preference["back_urls"] = map[string]any{
+			"success": order.RedirectURL,
+			"failure": order.RedirectURL,
+			"pending": order.RedirectURL,
+		}
+		preference["auto_return"] = "approved"
 	}
 	// dispatcher is stateless, so external_reference + notification_url
 	// carry the order id into the webhook instead.
@@ -172,75 +165,55 @@ func mercadoItemTitle(order paygate.Order) string {
 	return "Payment"
 }
 
-// mercadoFirstNonEmpty returns the first non-empty argument ("" when all empty).
-func mercadoFirstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-// HandleWebhook parses the Mercado Pago callback and confirms the payment
-// take the payment id (webhook "data.id" or callback "payment_id"),
-// GET /v1/payments/{id} and map status ("approved" → succeeded,
-// "rejected" → failed, "refunded" → refunded).
+// HandleWebhook takes only the payment id from the notification and reads
+// the payment back with GET /v1/payments/{id}. The id comes as JSON
+// {"type":"payment","data":{"id":...}}, as ?topic=payment&id=... on the URL,
+// or as payment_id on the browser return.
 func (g *MercadoGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.accessToken == "" {
 		return paygate.OrderResult{}, fmt.Errorf("mercado: access_token required")
 	}
-
-	// Two callback shapes:
-	//  1. IPN/webhook: JSON {"action":"paygate.updated","data":{"id":"..."}}.
-	//  2. Checkout Pro return redirect: query params (status, payment_id,
-	paymentID := ""
-	orderID := ""
-	status := ""
 	var webhook struct {
-		Action string `json:"action"`
-		Type   string `json:"type"`
-		Data   struct {
-			ID any `json:"id"`
+		Type  string `json:"type"`
+		Topic string `json:"topic"`
+		Data  struct {
+			ID flexString `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(payload, &webhook); err == nil && webhook.Data.ID != nil {
-		paymentID = fmt.Sprintf("%v", webhook.Data.ID)
-	} else if vals, err := url.ParseQuery(string(payload)); err == nil {
-		paymentID = mercadoFirstNonEmpty(vals.Get("data.id"), vals.Get("payment_id"), vals.Get("collection_id"))
-		orderID = mercadoFirstNonEmpty(vals.Get("external_reference"), vals.Get("order_id"))
-		status = mercadoFirstNonEmpty(vals.Get("status"), vals.Get("collection_status"))
+	vals := callbackQuery(headers)
+	if json.Unmarshal(payload, &webhook) != nil {
+		if form, err := url.ParseQuery(string(payload)); err == nil {
+			for k, v := range form {
+				vals[k] = v
+			}
+		}
 	}
-
-	if paymentID != "" {
-		// Confirm with the API like isPaymentApproved().
-		var p struct {
-			ID                string `json:"id"`
-			Status            string `json:"status"`
-			ExternalReference string `json:"external_reference"`
-		}
-		if err := g.mercadoCall(ctx, http.MethodGet, "/v1/payments/"+url.PathEscape(paymentID), nil, &p); err != nil {
-			return paygate.OrderResult{}, err
-		}
-		if p.ExternalReference != "" {
-			orderID = p.ExternalReference
-		}
-		return paygate.OrderResult{
-			OrderID:       orderID,
-			PaymentStatus: mercadoMapStatus(p.Status),
-			TransactionID: mercadoFirstNonEmpty(p.ID, paymentID),
-			RawResponse:   payload,
-		}, nil
+	topic := firstNonEmpty(webhook.Type, webhook.Topic, vals.Get("type"), vals.Get("topic"))
+	if topic != "" && topic != "payment" {
+		// merchant_order and others; the payment has its own notification.
+		return paygate.OrderResult{}, fmt.Errorf("mercado: %s: %w", truncate(topic, 40), paygate.ErrIgnored)
 	}
-
-	// No payment id (e.g. plain redirect without collection_id): map the
-	if status == "" && orderID == "" {
+	paymentID := firstNonEmpty(string(webhook.Data.ID), vals.Get("data.id"),
+		vals.Get("payment_id"), vals.Get("collection_id"), vals.Get("id"))
+	if paymentID == "" {
 		return paygate.OrderResult{}, fmt.Errorf("mercado: payment id missing in callback payload")
 	}
+
+	var p struct {
+		ID                flexString `json:"id"`
+		Status            string     `json:"status"`
+		ExternalReference string     `json:"external_reference"`
+	}
+	if err := g.mercadoCall(ctx, http.MethodGet, "/v1/payments/"+url.PathEscape(paymentID), nil, &p); err != nil {
+		return paygate.OrderResult{}, err
+	}
+	if p.ExternalReference == "" {
+		return paygate.OrderResult{}, fmt.Errorf("mercado: payment %s has no order id: %w", paymentID, paygate.ErrIgnored)
+	}
 	return paygate.OrderResult{
-		OrderID:       orderID,
-		PaymentStatus: mercadoMapStatus(status),
-		TransactionID: paymentID,
+		OrderID:       p.ExternalReference,
+		PaymentStatus: mercadoMapStatus(p.Status),
+		TransactionID: firstNonEmpty(string(p.ID), paymentID),
 		RawResponse:   payload,
 	}, nil
 }
@@ -272,10 +245,9 @@ func (g *MercadoGateway) Refund(ctx context.Context, order paygate.Order, amount
 		return fmt.Errorf("mercado: payment_id (transaction_id) required for refund")
 	}
 
-	var body any
+	body := map[string]any{}
 	if amount.GreaterThan(decimal.Zero) {
-		refundAmount, _ := amount.Float64()
-		body = map[string]any{"amount": refundAmount}
+		body["amount"] = jsonAmount(amount)
 	}
 	var out struct {
 		ID     any    `json:"id"`

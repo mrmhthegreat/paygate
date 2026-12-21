@@ -1,122 +1,101 @@
-// Command quickstart shows the smallest complete paygate integration: a
-// settings-driven gateway, a checkout endpoint, and a signature-verified
-// webhook endpoint.
-//
-// Run it with Stripe test keys:
+// Command quickstart is the smallest complete paygate integration: a checkout
+// endpoint and a verified webhook endpoint for whichever gateway you choose.
 //
 //	export PAYGATE_GATEWAY=stripe
-//	export PAYGATE_SECRET_KEY=sk_test_...
-//	export PAYGATE_WEBHOOK_SECRET=whsec_...
+//	export PAYGATE_STRIPE_SECRET_KEY=sk_test_...
+//	export PAYGATE_STRIPE_WEBHOOK_SECRET=whsec_...
 //	go run ./examples/quickstart
 //
-// Then:
-//
-//	curl -i "http://localhost:8080/pay?order=ORD-1&amount=49.00"
-//	# -> 303 to the hosted checkout URL
+// Then open http://localhost:8080/pay?order=ORD1 in a browser. Providers can
+// only deliver webhooks to a public address: set PAYGATE_BASE_URL to your
+// tunnel's URL (cloudflared, ngrok) to try them.
 package main
 
 import (
-	"encoding/json"
-	"io"
+	"context"
 	"log"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
-	// Side-effect import: registers all built-in adapters in the default
-	// registry. Import only the drivers you need to keep the dependency
-	// surface minimal.
-	_ "github.com/paygate-go/paygate/gateways"
+	"github.com/mrmhthegreat/paygate"
+	_ "github.com/mrmhthegreat/paygate/gateways" // registers all adapters
 )
+
+// orders stands in for your database: order id → payment status.
+type orders struct {
+	mu     sync.Mutex
+	status map[string]string
+}
+
+func (o *orders) set(id, status string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !paygate.CanTransition(o.status[id], status) {
+		return false
+	}
+	o.status[id] = status
+	return true
+}
 
 func main() {
 	name := envOr("PAYGATE_GATEWAY", "stripe")
-	factory, ok := paygate.LookupFactory(name)
-	if !ok {
-		log.Fatalf("gateway %q is not registered", name)
+	gw, err := paygate.New(name, paygate.SettingsFromEnv(name))
+	if err != nil {
+		log.Printf("settings are read from PAYGATE_%s_<SETTING>", strings.ToUpper(name))
+		log.Fatal(err)
 	}
-
-	// Build the gateway from a settings map. A real app loads these from
-	// its database/settings store — see paygate.FieldsOf to render the
-	// form dynamically.
-	settings := map[string]string{}
-	for _, field := range []string{
-		"secret_key", "publishable_key", "webhook_secret",
-		"client_id", "client_secret", "api_key", "api_secret",
-		"mode", "network", "source_code",
-	} {
-		if v := os.Getenv("PAYGATE_" + strings.ToUpper(field)); v != "" {
-			settings[field] = v
-		}
-	}
-	gw := factory(settings)
-
-	log.Printf("paygate quickstart: gateway=%s fields:", gw.Name())
-	for _, f := range paygate.FieldsOf(gw) {
-		log.Printf("  - %-16s %s%s", f.Name, f.Label, mask(f.Secret))
-	}
+	baseURL := strings.TrimSuffix(envOr("PAYGATE_BASE_URL", "http://localhost:8080"), "/")
+	db := &orders{status: map[string]string{}}
 
 	http.HandleFunc("/pay", func(w http.ResponseWriter, r *http.Request) {
-		orderID := r.URL.Query().Get("order")
-		if orderID == "" {
+		id := r.URL.Query().Get("order")
+		if id == "" {
 			http.Error(w, "missing ?order=", http.StatusBadRequest)
 			return
 		}
-		amount := envOr("PAYGATE_AMOUNT", "49.00")
-		if a := r.URL.Query().Get("amount"); a != "" {
-			amount = a
-		}
+		// Take the amount from your own records, never from the request.
 		url, err := gw.CreateCheckout(r.Context(), paygate.Order{
-			OrderID:       orderID,
-			Amount:        decimal.RequireFromString(amount),
+			OrderID:       id,
+			Amount:        decimal.RequireFromString("49.00"),
 			Currency:      envOr("PAYGATE_CURRENCY", "USD"),
-			Description:   "paygate quickstart order " + orderID,
-			CustomerEmail: r.URL.Query().Get("email"),
-			RedirectURL:   "http://localhost:8080/done",
-			WebhookURL:    "http://localhost:8080/webhook/" + gw.Name(),
+			Description:   "Quickstart order",
+			CustomerName:  "Jane Doe",
+			CustomerEmail: "jane@example.com",
+			CustomerPhone: "5550100",
+			RedirectURL:   baseURL + "/done",
+			WebhookURL:    baseURL + "/webhooks/" + name,
 		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			log.Printf("checkout: %v", err)
+			http.Error(w, "could not start the payment", http.StatusBadGateway)
 			return
 		}
-		http.Redirect(w, r, url, http.StatusSeeOther)
+		paygate.Redirect(w, r, url)
 	})
 
-	// Webhook: read the RAW body first — signature verification needs the
-	// exact bytes.
-	http.HandleFunc("/webhook/"+gw.Name(), func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err != nil {
-			http.Error(w, "read error", http.StatusBadRequest)
-			return
+	hook := paygate.Handler(gw, func(_ context.Context, gateway string, res paygate.OrderResult) error {
+		if db.set(res.OrderID, res.PaymentStatus) {
+			log.Printf("%s: order %s is now %s (transaction %s)",
+				gateway, res.OrderID, res.PaymentStatus, res.TransactionID)
 		}
-		result, err := gw.HandleWebhook(r.Context(), body, r.Header)
-		if err != nil {
-			// Bad signature/verification: reject so the provider retries.
-			log.Printf("webhook rejected: %v", err)
-			http.Error(w, "verification failed", http.StatusBadRequest)
-			return
-		}
-		log.Printf("webhook: order=%s status=%s txn=%s",
-			result.OrderID, result.PaymentStatus, result.TransactionID)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(result)
+		return nil
 	})
+	hook.OnError = func(_ *http.Request, err error) { log.Printf("webhook rejected: %v", err) }
+	hook.ReturnURL = func(paygate.OrderResult) string { return baseURL + "/done" }
+	http.Handle("/webhooks/"+name, hook)
 
-	http.HandleFunc("/done", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("Payment redirect received. The webhook is the source of truth.\n"))
+	http.HandleFunc("/done", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("Thank you. The webhook confirms the payment.\n"))
 	})
 
 	addr := envOr("PAYGATE_ADDR", ":8080")
-	log.Printf("listening on %s (try: /pay?order=ORD-1)", addr)
-	srv := &http.Server{
-		Addr:              addr,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	log.Printf("%s ready: %s/pay?order=ORD1", name, baseURL)
+	srv := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(srv.ListenAndServe())
 }
 
@@ -125,11 +104,4 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func mask(secret bool) string {
-	if secret {
-		return " (secret)"
-	}
-	return ""
 }

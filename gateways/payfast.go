@@ -2,18 +2,18 @@ package gateways
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/md5"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -29,7 +29,7 @@ type PayfastGateway struct {
 	mode        string // "sandbox" or "live"
 }
 
-// New constructs a PayfastGateway from the merchant's stored settings.
+// NewPayfast constructs a PayfastGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
@@ -37,7 +37,6 @@ type PayfastGateway struct {
 //	merchant_key  — PayFast merchant key
 //	passphrase    — PayFast passphrase (optional, secures the signature)
 //	mode          — "sandbox" or "live"
-//	enabled       — "1" / "0"
 func NewPayfast(settings map[string]string) paygate.PaymentGateway {
 	g := &PayfastGateway{mode: "sandbox"}
 	if settings != nil {
@@ -59,7 +58,7 @@ var (
 	payfastSandboxBase = "https://sandbox.payfast.co.za"
 )
 
-// live → www.payfast.co.za, else sandbox).
+// payfastBase returns the host for the configured mode.
 func (g *PayfastGateway) payfastBase() string {
 	if g.mode == "live" {
 		return payfastLiveBase
@@ -67,39 +66,36 @@ func (g *PayfastGateway) payfastBase() string {
 	return payfastSandboxBase
 }
 
-// payfastField is one ordered form field. PayFast's signature is computed over
-// the fields in the order they are sent/received, so the
-// slice preserves that order.
-type payfastField struct {
-	key   string
-	value string
+// payfastField is one ordered form field. PayFast signs fields in the order
+// they are sent or received.
+type payfastField = formField
+
+// payfastEncode matches PHP's urlencode, which PayFast signs with.
+func payfastEncode(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "~", "%7E")
 }
 
-// key=urlencode(trim(value)) for every non-empty value (skipping the
-// "signature" field itself), join with "&", append "&passphrase=..." when a
-// setting key exists but is blank; we follow PayFast's canonical rule and only
-// include a non-empty passphrase (sandbox never validates, live does).
-func payfastSignature(fields []payfastField, passphrase string) string {
-	var b strings.Builder
+// payfastParamString joins fields as key=value&... in the order given, up to
+// the signature. Requests leave out empty fields; notifications keep them.
+func payfastParamString(fields []payfastField, keepEmpty bool) string {
+	var parts []string
 	for _, f := range fields {
-		if f.key == "signature" || f.value == "" {
-			continue
+		if f.key == "signature" {
+			break
 		}
-		if b.Len() > 0 {
-			b.WriteByte('&')
+		if f.value != "" || keepEmpty {
+			parts = append(parts, f.key+"="+payfastEncode(strings.TrimSpace(f.value)))
 		}
-		b.WriteString(f.key)
-		b.WriteByte('=')
-		b.WriteString(url.QueryEscape(strings.TrimSpace(f.value)))
 	}
+	return strings.Join(parts, "&")
+}
+
+// payfastSignature returns md5(params[&passphrase=...]).
+func payfastSignature(params, passphrase string) string {
 	if passphrase != "" {
-		if b.Len() > 0 {
-			b.WriteByte('&')
-		}
-		b.WriteString("passphrase=")
-		b.WriteString(url.QueryEscape(strings.TrimSpace(passphrase)))
+		params += "&passphrase=" + payfastEncode(strings.TrimSpace(passphrase))
 	}
-	sum := md5.Sum([]byte(b.String()))
+	sum := md5.Sum([]byte(params))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -126,26 +122,9 @@ func payfastParseForm(payload []byte) []payfastField {
 	return fields
 }
 
-// '?status=' blindly; this handles URLs that already carry a query string).
-func payfastWithParam(baseURL, key, value string) string {
-	sep := "?"
-	if strings.Contains(baseURL, "?") {
-		sep = "&"
-	}
-	return baseURL + sep + key + "=" + url.QueryEscape(value)
-}
-
-// CreateCheckout builds the signed PayFast process form.
-//
-// merchant_key, return_url, cancel_url, notify_url, name_first,
-// email_address, m_payment_id, amount, item_name} with
-//
-//	signature = md5(concat of key=urlencode(trim(val)) for non-empty values
-//	             [+ passphrase])
-//
-// then POSTs it to {host}/eng/process and redirects the buyer to the effective
-// URL. The Go interface returns a URL, so we return the same signed form as a
-// data:text/html;base64 auto-submitting page (the browser POSTs it to
+// CreateCheckout builds the signed form for {host}/eng/process. PayFast takes
+// a browser POST, so the result is a self-submitting page; send it with
+// paygate.Redirect.
 func (g *PayfastGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.merchantID == "" || g.merchantKey == "" {
 		return "", fmt.Errorf("payfast: merchant_id and merchant_key required")
@@ -153,46 +132,57 @@ func (g *PayfastGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("payfast: amount must be positive")
 	}
+	if order.Currency != "" && !strings.EqualFold(order.Currency, "ZAR") {
+		return "", fmt.Errorf("payfast: only ZAR is supported, not %s", order.Currency)
+	}
+	returnURL := firstNonEmpty(order.RedirectURL, order.WebhookURL)
 
-	// {url}?status=success / ?status=cancel / ?status=notify.
-	statusURL := order.WebhookURL
-	if statusURL == "" {
-		statusURL = order.RedirectURL
+	var fields []payfastField
+	for _, f := range []payfastField{ // the order is part of the signature
+		{"merchant_id", g.merchantID},
+		{"merchant_key", g.merchantKey},
+		{"return_url", returnURL},
+		{"cancel_url", returnURL},
+		{"notify_url", order.WebhookURL},
+		{"name_first", clip(order.CustomerName, 100)},
+		{"email_address", order.CustomerEmail},
+		{"m_payment_id", order.OrderID},
+		{"amount", order.Amount.StringFixed(2)},
+		{"item_name", clip(firstNonEmpty(order.Description, "Order "+order.OrderID), 100)},
+	} {
+		if f.value = strings.TrimSpace(f.value); f.value != "" {
+			fields = append(fields, f)
+		}
 	}
-	itemName := order.Description
-	if itemName == "" {
-		itemName = "item"
-	}
+	signature := payfastSignature(payfastParamString(fields, false), g.passphrase)
+	fields = append(fields, payfastField{"signature", signature})
+	return postForm(g.payfastBase()+"/eng/process", fields), nil
+}
 
-	fields := []payfastField{
-		{key: "merchant_id", value: g.merchantID},
-		{key: "merchant_key", value: g.merchantKey},
-		{key: "return_url", value: payfastWithParam(statusURL, "status", "success")},
-		{key: "cancel_url", value: payfastWithParam(statusURL, "status", "cancel")},
-		{key: "notify_url", value: payfastWithParam(statusURL, "status", "notify")},
-		{key: "name_first", value: order.CustomerName},
-		{key: "email_address", value: order.CustomerEmail},
-		{key: "m_payment_id", value: order.OrderID},
-		{key: "amount", value: order.Amount.StringFixed(2)},
-		{key: "item_name", value: itemName},
+// payfastValidate asks PayFast whether it sent a notification.
+func (g *PayfastGateway) payfastValidate(ctx context.Context, params string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		g.payfastBase()+"/eng/query/validate", strings.NewReader(params))
+	if err != nil {
+		return err
 	}
-	signature := payfastSignature(fields, g.passphrase)
-	fields = append(fields, payfastField{key: "signature", value: signature})
-
-	var b strings.Builder
-	b.WriteString(`<form id="payfast-form" action="` + html.EscapeString(g.payfastBase()+"/eng/process") + `" method="POST">`)
-	for _, f := range fields {
-		b.WriteString(`<input type="hidden" name="` + html.EscapeString(f.key) + `" value="` + html.EscapeString(f.value) + `">`)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := doHTTP(req)
+	if err != nil {
+		return fmt.Errorf("payfast: http: %w", err)
 	}
-	b.WriteString(`</form><script>document.getElementById("payfast-form").submit();</script>`)
-	return "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(b.String())), nil
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+	if resp.StatusCode >= 400 || strings.TrimSpace(string(body)) != "VALID" {
+		return fmt.Errorf("payfast: ITN not confirmed by PayFast (%s)", resp.Status)
+	}
+	return nil
 }
 
 // HandleWebhook verifies the PayFast ITN (Instant Transaction Notification)
-// signature by recomputing the md5 over the received fields.
-//
-// status=success return redirect; the notify POST is re-signed with
-// (excluding "signature"). payment_status COMPLETE → succeeded, CANCELLED /
+// signature by recomputing the md5 over the received fields, then has PayFast
+// confirm it. The second step matters: without a passphrase the signature
+// contains no secret, so anyone could compute it. payment_status COMPLETE → succeeded, CANCELLED /
 // FAILED → failed, anything else stays pending.
 func (g *PayfastGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.merchantID == "" || g.merchantKey == "" {
@@ -214,8 +204,15 @@ func (g *PayfastGateway) HandleWebhook(ctx context.Context, payload []byte, head
 	if signature == "" {
 		return paygate.OrderResult{}, fmt.Errorf("payfast: missing signature in callback")
 	}
-	if expected := payfastSignature(fields, g.passphrase); expected != signature {
+	params := payfastParamString(fields, true)
+	if !hmac.Equal([]byte(payfastSignature(params, g.passphrase)), []byte(signature)) {
 		return paygate.OrderResult{}, fmt.Errorf("payfast: ITN signature mismatch")
+	}
+	if form["merchant_id"] != g.merchantID {
+		return paygate.OrderResult{}, fmt.Errorf("payfast: ITN is for another merchant")
+	}
+	if err := g.payfastValidate(ctx, params); err != nil {
+		return paygate.OrderResult{}, err
 	}
 
 	orderID := form["m_payment_id"]
@@ -239,9 +236,9 @@ func (g *PayfastGateway) HandleWebhook(ctx context.Context, payload []byte, head
 	}, nil
 }
 
-// processed from the merchant dashboard (no public refund REST API).
+// Refund is not implemented: refunds are made from the PayFast dashboard.
 func (g *PayfastGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("payfast: refunds not supported")
+	return refundUnsupported("payfast")
 }
 
 func init() {

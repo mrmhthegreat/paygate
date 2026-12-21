@@ -2,12 +2,11 @@ package gateways
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/md5"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,7 +14,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -32,7 +31,7 @@ type PayhereGateway struct {
 	mode           string // "sandbox" or "live"
 }
 
-// New constructs a PayhereGateway from the merchant's stored settings.
+// NewPayhere constructs a PayhereGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
@@ -41,7 +40,6 @@ type PayhereGateway struct {
 //	app_id           — PayHere app ID (merchant API / verification)
 //	app_secret       — PayHere app secret (merchant API / verification)
 //	mode             — "sandbox" or "live"
-//	enabled          — "1" / "0"
 func NewPayhere(settings map[string]string) paygate.PaymentGateway {
 	g := &PayhereGateway{mode: "sandbox"}
 	if settings != nil {
@@ -64,7 +62,7 @@ var (
 	payhereSandboxAPIBase = "https://sandbox.payhere.lk"
 )
 
-// mode == 'live' ? 'https://www.payhere.lk' : 'https://sandbox.payhere.lk').
+// payhereBase returns the host for the configured mode.
 func (g *PayhereGateway) payhereBase() string {
 	if g.mode == "live" {
 		return payhereLiveAPIBase
@@ -84,9 +82,8 @@ func (g *PayhereGateway) payhereMD5(s string) string {
 //	hash          = strtoupper(md5(merchant_id + order_id + amount +
 //	                       currency + hashedSecret))
 //
-// then renders an auto-submitting POST form to {base}/pay/checkout. The
-// PaymentGateway interface returns a URL, so we return the same auto-submitting form page as
-// a data:text/html;base64 URL (the browser POSTs the identical signed form).
+// PayHere takes a browser POST to {base}/pay/checkout, so the result is a
+// self-submitting page; send it with paygate.Redirect.
 func (g *PayhereGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.merchantID == "" || g.merchantSecret == "" {
 		return "", fmt.Errorf("payhere: merchant_id and merchant_secret required")
@@ -110,43 +107,37 @@ func (g *PayhereGateway) CreateCheckout(ctx context.Context, order paygate.Order
 		notifyURL = returnURL
 	}
 
-	fields := []struct{ key, value string }{
+	first, last := splitName(order.CustomerName)
+	fields := []formField{
 		{"merchant_id", g.merchantID},
 		{"return_url", returnURL},
 		{"cancel_url", returnURL},
 		{"notify_url", notifyURL},
 		{"order_id", order.OrderID},
-		{"items", order.Description},
+		{"items", firstNonEmpty(order.Description, "Order "+order.OrderID)},
 		{"currency", order.Currency},
 		{"amount", amount},
-		{"first_name", order.CustomerName},
-		{"last_name", ""},
+		{"first_name", first},
+		{"last_name", last},
 		{"email", order.CustomerEmail},
-		{"phone", ""},
+		{"phone", order.CustomerPhone},
 		{"address", ""},
 		{"city", ""},
 		{"country", "Sri Lanka"},
 		{"hash", hash},
 	}
 
-	var b strings.Builder
-	b.WriteString(`<form id="payhere-form" action="` + html.EscapeString(g.payhereBase()+"/pay/checkout") + `" method="POST">`)
-	for _, f := range fields {
-		b.WriteString(`<input type="hidden" name="` + html.EscapeString(f.key) + `" value="` + html.EscapeString(f.value) + `">`)
-	}
-	b.WriteString(`</form><script>document.getElementById("payhere-form").submit();</script>`)
-	return "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(b.String())), nil
+	return postForm(g.payhereBase()+"/pay/checkout", fields), nil
 }
 
 // HandleWebhook parses the PayHere notification and normalizes the result.
 //
-// (optionally) re-checking the payment through the merchant API. We verify the
-// documented PayHere notify signature (md5sig) whenever it is present:
+// The notify signature (md5sig) is required:
 //
 //	md5sig = strtoupper(md5(merchant_id + order_id + payhere_amount +
 //	           payhere_currency + status_code + strtoupper(md5(merchant_secret))))
 //
-// and map status_code: 2 → succeeded, 0 → pending, -1/-2/-3 → failed. The
+// and map status_code: 2 → succeeded, 0 → pending, -1/-2 → failed, -3 → refunded. The
 // transaction is re-verified through payhereSearch when app credentials are
 // configured.
 func (g *PayhereGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
@@ -162,27 +153,25 @@ func (g *PayhereGateway) HandleWebhook(ctx context.Context, payload []byte, head
 		return paygate.OrderResult{}, fmt.Errorf("payhere: order_id missing in callback")
 	}
 
-	if sig := form.Get("md5sig"); sig != "" {
-		expected := strings.ToUpper(g.payhereMD5(
-			form.Get("merchant_id") + orderID + form.Get("payhere_amount") +
-				form.Get("payhere_currency") + form.Get("status_code") +
-				strings.ToUpper(g.payhereMD5(g.merchantSecret))))
-		if !strings.EqualFold(expected, sig) {
-			return paygate.OrderResult{}, fmt.Errorf("payhere: callback signature mismatch")
-		}
+	expected := strings.ToUpper(g.payhereMD5(
+		form.Get("merchant_id") + orderID + form.Get("payhere_amount") +
+			form.Get("payhere_currency") + form.Get("status_code") +
+			strings.ToUpper(g.payhereMD5(g.merchantSecret))))
+	if !hmac.Equal([]byte(expected), []byte(strings.ToUpper(form.Get("md5sig")))) {
+		return paygate.OrderResult{}, fmt.Errorf("payhere: callback signature missing or wrong")
 	}
 
-	status := paygate.StatusFailed
+	status := paygate.StatusFailed // -1 cancelled, -2 failed
 	switch form.Get("status_code") {
-	case "2": // success
+	case "2":
 		status = paygate.StatusSucceeded
-	case "0": // pending
+	case "0":
 		status = paygate.StatusPending
-	default: // -1 cancelled, -2 failed, -3 chargeback
-		status = paygate.StatusFailed
+	case "-3": // chargeback
+		status = paygate.StatusRefunded
 	}
 
-	// callback". We keep the re-fetch as a confirmation step: an explicit API
+	// With app credentials, confirm through the merchant API too: an explicit
 	// record that has not been RECEIVED downgrades a success callback, while
 	// API errors (sandbox) leave the callback result untouched.
 	if status == paygate.StatusSucceeded && g.appID != "" && g.appSecret != "" {
@@ -199,14 +188,13 @@ func (g *PayhereGateway) HandleWebhook(ctx context.Context, payload []byte, head
 	}, nil
 }
 
-// processed via the merchant portal (subscription charging API not wired up).
+// Refund is not implemented: refunds are made from the PayHere portal.
 func (g *PayhereGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("payhere: refunds not supported")
+	return refundUnsupported("payhere")
 }
 
-// client-credentials token from /merchant/v1/oauth/token (Basic app id /
-// app secret) and query /merchant/v1/payment/search?order_id=...; the payment
-// is verified when data[0].status == "RECEIVED".
+// payhereSearch asks the merchant API whether an order was paid: a token from
+// /merchant/v1/oauth/token, then /merchant/v1/payment/search?order_id=...
 func (g *PayhereGateway) payhereSearch(ctx context.Context, orderID string) (received, found bool, err error) {
 	base := g.payhereBase()
 
@@ -218,7 +206,7 @@ func (g *PayhereGateway) payhereSearch(ctx context.Context, orderID string) (rec
 	}
 	req.SetBasicAuth(g.appID, g.appSecret)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return false, false, fmt.Errorf("payhere: http: %w", err)
 	}
@@ -240,7 +228,7 @@ func (g *PayhereGateway) payhereSearch(ctx context.Context, orderID string) (rec
 		return false, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-	resp, err = sharedHTTPClient.Do(req)
+	resp, err = doHTTP(req)
 	if err != nil {
 		return false, false, fmt.Errorf("payhere: http: %w", err)
 	}

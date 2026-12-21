@@ -2,6 +2,7 @@ package gateways
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -14,7 +15,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -36,7 +37,6 @@ type EasebuzzGateway struct {
 //	key      — Easebuzz merchant key
 //	salt     — Easebuzz merchant salt
 //	mode     — "sandbox" or "live"
-//	enabled  — "1" / "0"
 func NewEasebuzz(settings map[string]string) paygate.PaymentGateway {
 	g := &EasebuzzGateway{mode: "sandbox"}
 	if settings != nil {
@@ -55,6 +55,9 @@ func (g *EasebuzzGateway) Name() string { return "easebuzz" }
 var (
 	easebuzzLiveAPIBase    = "https://pay.easebuzz.in"
 	easebuzzSandboxAPIBase = "https://testpay.easebuzz.in"
+
+	easebuzzLiveDashboard    = "https://dashboard.easebuzz.in"
+	easebuzzSandboxDashboard = "https://testdashboard.easebuzz.in"
 )
 
 // easebuzzBase picks the portal host for the configured mode.
@@ -65,8 +68,9 @@ func (g *EasebuzzGateway) easebuzzBase() string {
 	return easebuzzSandboxAPIBase
 }
 
-// sha512 over "key|txnid|amount|productinfo|firstname|email|udf1|...|udf10|salt"
-// empty udf1..udf5 and no udf6..udf10).
+// easebuzzRequestHash signs a payment request:
+// sha512(key|txnid|amount|productinfo|firstname|email|udf1|...|udf10|salt).
+// The adapter leaves the udf fields empty.
 func easebuzzRequestHash(key, txnid, amount, productinfo, firstname, email, salt string) string {
 	parts := make([]string, 0, 17)
 	parts = append(parts, key, txnid, amount, productinfo, firstname, email)
@@ -79,13 +83,12 @@ func easebuzzRequestHash(key, txnid, amount, productinfo, firstname, email, salt
 }
 
 // easebuzzResponseHash ports Easebuzz's documented response (reverse) hash:
-// sha512 over "salt|status|udf1|...|udf10|email|firstname|productinfo|amount|
-// reverse hash is the documented way to authenticate the surl/furl POST, so
-// it is verified whenever Easebuzz includes one.
+// sha512 over "salt|status|udf10|...|udf1|email|firstname|productinfo|amount|
+// txnid|key", the request hash in reverse.
 func easebuzzResponseHash(salt, key string, form url.Values) string {
-	udfs := make([]string, 10)
-	for i := 1; i <= 10; i++ {
-		udfs[i-1] = form.Get("udf" + strconv.Itoa(i))
+	udfs := make([]string, 0, 10)
+	for i := 10; i >= 1; i-- {
+		udfs = append(udfs, form.Get("udf"+strconv.Itoa(i)))
 	}
 	parts := make([]string, 0, 18)
 	parts = append(parts, salt, form.Get("status"))
@@ -109,7 +112,7 @@ func (g *EasebuzzGateway) easebuzzPost(ctx context.Context, reqURL string, form 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("easebuzz: http: %w", err)
 	}
@@ -145,26 +148,18 @@ func (g *EasebuzzGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	amount := order.Amount.Round(2).StringFixed(2)
 	productinfo := order.Description
 	if productinfo == "" {
-		productinfo = "Usage Subscription"
+		productinfo = "Payment"
 	}
 	firstname := order.CustomerName
 	if firstname == "" {
 		firstname = "Customer"
 	}
 
-	// query) and generates a separate random txnid kept in the session; the
-	// stateless Go adapter uses the order id as txnid so the callback can be
-	// mapped back to the order row.
-	surl := order.WebhookURL
-	furl := order.WebhookURL
-	if order.OrderID != "" {
-		sep := "?"
-		if strings.Contains(order.WebhookURL, "?") {
-			sep = "&"
-		}
-		surl = order.WebhookURL + sep + "status=success&order_id=" + url.QueryEscape(order.OrderID)
-		furl = order.WebhookURL + sep + "status=failed"
+	// Easebuzz requires a phone number.
+	if order.CustomerPhone == "" {
+		return "", fmt.Errorf("easebuzz: customer phone required")
 	}
+	callback := firstNonEmpty(order.WebhookURL, order.RedirectURL)
 
 	form := url.Values{}
 	form.Set("key", g.key)
@@ -172,11 +167,10 @@ func (g *EasebuzzGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	form.Set("amount", amount)
 	form.Set("firstname", firstname)
 	form.Set("email", order.CustomerEmail)
-	// payment form; the Go Order carries no phone field, so it stays blank.
-	form.Set("phone", "")
+	form.Set("phone", order.CustomerPhone)
 	form.Set("productinfo", productinfo)
-	form.Set("surl", surl)
-	form.Set("furl", furl)
+	form.Set("surl", callback)
+	form.Set("furl", callback)
 	for i := 1; i <= 5; i++ {
 		form.Set("udf"+strconv.Itoa(i), "") // the API expects udf1..udf5, empty is allowed
 	}
@@ -210,9 +204,8 @@ func (g *EasebuzzGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	return g.easebuzzBase() + "/pay/" + accessKey, nil
 }
 
-// HandleWebhook verifies the Easebuzz response hash and parses the surl/furl
-// status === 'success' ⇒ succeeded,
-// documented reverse hash is verified here whenever Easebuzz sends one).
+// HandleWebhook verifies the reverse hash of the form that Easebuzz posts
+// through the customer's browser, and to the webhook set in its dashboard.
 func (g *EasebuzzGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.salt == "" {
 		return paygate.OrderResult{}, fmt.Errorf("easebuzz: salt required for signature verification")
@@ -222,16 +215,17 @@ func (g *EasebuzzGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 		return paygate.OrderResult{}, fmt.Errorf("easebuzz: invalid callback payload: %w", err)
 	}
 
-	if hash := form.Get("hash"); hash != "" {
-		expected := easebuzzResponseHash(g.salt, g.key, form)
-		if !strings.EqualFold(expected, hash) {
-			return paygate.OrderResult{}, fmt.Errorf("easebuzz: response hash mismatch")
-		}
+	expected := easebuzzResponseHash(g.salt, g.key, form)
+	if !hmac.Equal([]byte(expected), []byte(strings.ToLower(form.Get("hash")))) {
+		return paygate.OrderResult{}, fmt.Errorf("easebuzz: response hash missing or wrong")
 	}
 
 	status := paygate.StatusFailed
-	if form.Get("status") == "success" {
+	switch form.Get("status") {
+	case "success":
 		status = paygate.StatusSucceeded
+	case "pending", "initiated", "preinitiated":
+		status = paygate.StatusPending
 	}
 	return paygate.OrderResult{
 		OrderID:       form.Get("txnid"),
@@ -241,48 +235,46 @@ func (g *EasebuzzGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 	}, nil
 }
 
-// this ports Easebuzz's documented refund endpoint:
-// POST {base}/api/v1/txn/refund with {key, txnid, refund_amount, hash} where
-// hash = sha512(key|txnid|refund_amount|salt).
+// Refund uses Easebuzz's refund API v2:
+//
+//	POST {dashboard}/transaction/v2/refund
+//	hash = sha512(key|merchant_refund_id|easebuzz_id|refund_amount|salt)
+//
+// order.TransactionID must be the easepay_id from the webhook result.
 func (g *EasebuzzGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.key == "" || g.salt == "" {
 		return fmt.Errorf("easebuzz: key and salt required")
 	}
-	txnid := order.TransactionID
-	if txnid == "" {
-		txnid = order.OrderID
-	}
-	if txnid == "" {
-		return fmt.Errorf("easebuzz: no transaction id known for order")
+	if order.TransactionID == "" {
+		return fmt.Errorf("easebuzz: no transaction id known for order %s", order.OrderID)
 	}
 	if amount.LessThanOrEqual(decimal.Zero) {
 		return fmt.Errorf("easebuzz: refund amount must be positive")
 	}
-	refundAmount := amount.Round(2).StringFixed(2)
-	sum := sha512.Sum512([]byte(strings.Join([]string{g.key, txnid, refundAmount, g.salt}, "|")))
+	refundID := "R" + randomHex(10)
+	refundAmount := amount.StringFixed(2)
+	sum := sha512.Sum512([]byte(strings.Join(
+		[]string{g.key, refundID, order.TransactionID, refundAmount, g.salt}, "|")))
 	form := url.Values{}
 	form.Set("key", g.key)
-	form.Set("txnid", txnid)
+	form.Set("merchant_refund_id", refundID)
+	form.Set("easebuzz_id", order.TransactionID)
 	form.Set("refund_amount", refundAmount)
 	form.Set("hash", hex.EncodeToString(sum[:]))
 
+	host := easebuzzSandboxDashboard
+	if g.mode == "live" {
+		host = easebuzzLiveDashboard
+	}
 	var out struct {
 		Status json.RawMessage `json:"status"`
-		Data   json.RawMessage `json:"data"`
-		Msg    string          `json:"msg"`
+		Reason string          `json:"reason"`
 	}
-	if err := g.easebuzzPost(ctx, g.easebuzzBase()+"/api/v1/txn/refund", form, &out); err != nil {
+	if err := g.easebuzzPost(ctx, host+"/transaction/v2/refund", form, &out); err != nil {
 		return err
 	}
-	if !easebuzzOK(out.Status) {
-		msg := out.Msg
-		if msg == "" {
-			msg = strings.Trim(string(out.Data), `"`)
-		}
-		if msg == "" {
-			msg = "refund failed"
-		}
-		return fmt.Errorf("easebuzz: %s", truncate(msg, 300))
+	if s := strings.Trim(string(out.Status), `"`); s != "true" && s != "1" {
+		return fmt.Errorf("easebuzz: refund refused: %s", truncate(firstNonEmpty(out.Reason, "no reason given"), 300))
 	}
 	return nil
 }

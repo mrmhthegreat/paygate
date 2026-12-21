@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Never cancel a run on main: it may be in the middle of a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.21", stable]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race -shuffle=on -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out | tail -1
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Formatting
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: go.mod and generated docs are up to date
+        run: |
+          go mod tidy
+          go generate ./...
+          git diff --exit-code
+      - name: Release script
+        run: bash scripts/next-version_test.sh
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Choose the version
+        id: version
+        run: |
+          next="$(bash scripts/next-version.sh)"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+          echo "Next version: ${next:-none}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Tag and publish
+        if: steps.version.outputs.next != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.next }}
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
+      - name: Announce to the Go module proxy
+        if: steps.version.outputs.next != ''
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.version.outputs.next }}
+        run: curl -fsS --retry 3 "https://proxy.golang.org/github.com/mrmhthegreat/paygate/@v/${VERSION}.info"

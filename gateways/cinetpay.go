@@ -12,20 +12,18 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
 // CinetPay (Côte d'Ivoire / West Africa)
 // HTTP client only — the v2 JSON API (POST /v2/payment, /v2/payment/check).
-// signature on the init call; it posts JSON, so the port does too.
 // ============================================================
 
 // CinetpayGateway implements paygate.PaymentGateway for CinetPay.
 type CinetpayGateway struct {
 	siteID string
 	apiKey string
-	mode   string // "sandbox" or "live" — CinetPay has a single API host
 }
 
 // NewCinetpay constructs a CinetpayGateway from the merchant's stored settings.
@@ -34,16 +32,11 @@ type CinetpayGateway struct {
 //
 //	site_id  — CinetPay site ID
 //	api_key  — CinetPay API key
-//	mode     — "sandbox" or "live"
-//	enabled  — "1" / "0"
 func NewCinetpay(settings map[string]string) paygate.PaymentGateway {
-	g := &CinetpayGateway{mode: "sandbox"}
+	g := &CinetpayGateway{}
 	if settings != nil {
 		g.siteID = settings["site_id"]
 		g.apiKey = settings["api_key"]
-		if m := settings["mode"]; m != "" {
-			g.mode = m
-		}
 	}
 	return g
 }
@@ -99,11 +92,8 @@ type cinetpayCheckResponse struct {
 	Message     string `json:"message"`
 	Description string `json:"description"`
 	Data        struct {
-		Status     string `json:"status"`
-		PaymentID  string `json:"payment_id"`
-		OperatorID string `json:"operator_id"`
-		Amount     int64  `json:"amount"`
-		Currency   string `json:"currency"`
+		Status     string     `json:"status"`
+		OperatorID flexString `json:"operator_id"`
 	} `json:"data"`
 }
 
@@ -120,7 +110,7 @@ func (g *CinetpayGateway) cinetpayCall(ctx context.Context, path string, body an
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("cinetpay: CinetPay API connection error: %w", err)
 	}
@@ -144,18 +134,18 @@ func (g *CinetpayGateway) cinetpayCall(ctx context.Context, path string, body an
 	return nil
 }
 
-// cinetpayAmount formats the amount the way
-// everything else is whole units.
-func cinetpayAmount(amount decimal.Decimal, currency string) int64 {
-	switch strings.ToUpper(currency) {
-	case "USD", "EUR":
-		return amount.Mul(decimal.NewFromInt(100)).IntPart()
+// cinetpayAmount returns the amount in whole currency units, which is all
+// CinetPay accepts. A fraction is an error rather than a silently different
+// charge.
+func cinetpayAmount(amount decimal.Decimal) (int64, error) {
+	if !amount.Equal(amount.Truncate(0)) {
+		return 0, fmt.Errorf("cinetpay: amount %s must be a whole number", amount)
 	}
-	return amount.IntPart()
+	return amount.IntPart(), nil
 }
 
-// full name into first/last (defaults "Customer"/"User") and default the
-// email/phone when missing.
+// cinetpayCustomer splits the name and fills in the customer details CinetPay
+// insists on.
 func cinetpayCustomer(name, email string) (first, last, mail, phone string) {
 	first, last = "Customer", "User"
 	if trimmed := strings.TrimSpace(name); trimmed != "" {
@@ -197,13 +187,17 @@ func (g *CinetpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	if description == "" {
 		description = "Payment"
 	}
+	amount, err := cinetpayAmount(order.Amount)
+	if err != nil {
+		return "", err
+	}
 	first, last, mail, phone := cinetpayCustomer(order.CustomerName, order.CustomerEmail)
 
 	reqBody := cinetpayCheckoutRequest{
 		APIKey:          g.apiKey,
 		SiteID:          g.siteID,
 		TransactionID:   order.OrderID,
-		Amount:          cinetpayAmount(order.Amount, order.Currency),
+		Amount:          amount,
 		Currency:        order.Currency,
 		Description:     description,
 		ReturnURL:       returnURL,
@@ -212,7 +206,7 @@ func (g *CinetpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		CustomerName:    first,
 		CustomerSurname: last,
 		CustomerEmail:   mail,
-		CustomerPhone:   phone,
+		CustomerPhone:   firstNonEmpty(order.CustomerPhone, phone),
 		CustomerAddress: "Default Address",
 		CustomerCity:    "Abidjan",
 		CustomerCountry: "CI",
@@ -240,8 +234,7 @@ func (g *CinetpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 // HandleWebhook parses the form-encoded CinetPay notification
 // (cpm_trans_id et al.) and re-verifies the payment with the check API,
 // checkPaymentStatus() (POST /v2/payment/check) and
-// data.status == "ACCEPTED" marks the order succeeded — anything else has
-// failed.
+// whose data.status decides: ACCEPTED, REFUSED, or still waiting.
 func (g *CinetpayGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.siteID == "" || g.apiKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("cinetpay: site_id and api_key required")
@@ -267,18 +260,17 @@ func (g *CinetpayGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 		return paygate.OrderResult{}, err
 	}
 
-	status := paygate.StatusFailed
-	if check.Data.Status == "ACCEPTED" {
+	status := paygate.StatusPending // WAITING_FOR_CUSTOMER and the like
+	switch check.Data.Status {
+	case "ACCEPTED":
 		status = paygate.StatusSucceeded
-	}
-	txnID := check.Data.PaymentID
-	if txnID == "" {
-		txnID = transactionID
+	case "REFUSED":
+		status = paygate.StatusFailed
 	}
 	return paygate.OrderResult{
 		OrderID:       transactionID,
 		PaymentStatus: status,
-		TransactionID: txnID,
+		TransactionID: firstNonEmpty(string(check.Data.OperatorID), transactionID),
 		RawResponse:   payload,
 	}, nil
 }
@@ -286,7 +278,7 @@ func (g *CinetpayGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 // Refund — CinetPay exposes no public refund REST API;
 // refunds are processed manually from the merchant dashboard.
 func (g *CinetpayGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("cinetpay: refunds not supported")
+	return refundUnsupported("cinetpay")
 }
 
 func init() {

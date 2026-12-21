@@ -11,7 +11,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -29,7 +29,6 @@ type MollieGateway struct {
 // Settings keys:
 //
 //	api_key  — Mollie API key (used for all API calls)
-//	enabled  — "1" / "0"
 func NewMollie(settings map[string]string) paygate.PaymentGateway {
 	g := &MollieGateway{}
 	if settings != nil {
@@ -40,7 +39,7 @@ func NewMollie(settings map[string]string) paygate.PaymentGateway {
 
 func (g *MollieGateway) Name() string { return "mollie" }
 
-// Overridable for tests.
+// mollieAPIBase is overridable for tests.
 var mollieAPIBase = "https://api.mollie.com"
 
 // mollieCall performs one Bearer-token JSON REST call against the Mollie
@@ -63,7 +62,7 @@ func (g *MollieGateway) mollieCall(ctx context.Context, method, path string, bod
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("mollie: http: %w", err)
 	}
@@ -93,9 +92,8 @@ func (g *MollieGateway) mollieCall(ctx context.Context, method, path string, bod
 
 // CreateCheckout creates a Mollie payment and returns the checkout URL.
 // POST /v2/payments with
-// {amount: {currency, value: "10.00"}, description, redirectUrl}; the
-// on redirectUrl; this adapter additionally sends
-// webhookUrl + metadata.order_id as the task spec defines.)
+// {amount: {currency, value: "10.00"}, description, redirectUrl, webhookUrl}; the
+// order id travels in metadata.
 func (g *MollieGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.apiKey == "" {
 		return "", fmt.Errorf("mollie: api_key required")
@@ -117,7 +115,7 @@ func (g *MollieGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 	body := map[string]any{
 		"amount": map[string]any{
 			"currency": order.Currency,
-			"value":    order.Amount.StringFixed(2),
+			"value":    paygate.FormatAmount(order.Amount, order.Currency),
 		},
 		"description": description,
 		"redirectUrl": order.RedirectURL,
@@ -144,9 +142,8 @@ func (g *MollieGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 	return out.Links.Checkout.Href, nil
 }
 
-// HandleWebhook parses the Mollie webhook (form-encoded POST body
-// (status "paid" → succeeded, "failed"/"canceled"/"expired" → failed,
-// "refunded" → refunded; metadata.order_id is our order id).
+// HandleWebhook reads the payment id Mollie posts and fetches the payment
+// from the API, which is the only source for its status and order id.
 func (g *MollieGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.apiKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("mollie: api_key required")
@@ -165,6 +162,10 @@ func (g *MollieGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 		ID       string          `json:"id"`
 		Status   string          `json:"status"`
 		Metadata json.RawMessage `json:"metadata"`
+		// A refunded payment keeps the status "paid".
+		AmountRefunded struct {
+			Value decimal.Decimal `json:"value"`
+		} `json:"amountRefunded"`
 	}
 	if err := g.mollieCall(ctx, http.MethodGet, "/v2/payments/"+url.PathEscape(paymentID), nil, &out); err != nil {
 		return paygate.OrderResult{}, err
@@ -172,10 +173,11 @@ func (g *MollieGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 
 	status := paygate.StatusPending
 	switch out.Status {
-	case "paid", "paidout":
+	case "paid":
 		status = paygate.StatusSucceeded
-	case "refunded", "partially_refunded":
-		status = paygate.StatusRefunded
+		if out.AmountRefunded.Value.GreaterThan(decimal.Zero) {
+			status = paygate.StatusRefunded
+		}
 	case "failed", "canceled", "expired":
 		status = paygate.StatusFailed
 	}
@@ -194,6 +196,9 @@ func (g *MollieGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 				orderID = metaStr
 			}
 		}
+	}
+	if orderID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("mollie: payment %s has no order id: %w", out.ID, paygate.ErrIgnored)
 	}
 	return paygate.OrderResult{
 		OrderID:       orderID,
@@ -215,17 +220,17 @@ func (g *MollieGateway) Refund(ctx context.Context, order paygate.Order, amount 
 		return fmt.Errorf("mollie: payment_id (transaction_id) required for refund")
 	}
 
-	var body any
-	if amount.GreaterThan(decimal.Zero) {
-		if order.Currency == "" {
-			return fmt.Errorf("mollie: currency required for partial refund")
-		}
-		body = map[string]any{
-			"amount": map[string]any{
-				"currency": order.Currency,
-				"value":    amount.StringFixed(2),
-			},
-		}
+	if !amount.GreaterThan(decimal.Zero) {
+		amount = order.Amount // full refund
+	}
+	if order.Currency == "" || !amount.GreaterThan(decimal.Zero) {
+		return fmt.Errorf("mollie: amount and currency required for refund")
+	}
+	body := map[string]any{
+		"amount": map[string]any{
+			"currency": order.Currency,
+			"value":    paygate.FormatAmount(amount, order.Currency),
+		},
 	}
 	var out struct {
 		ID     string `json:"id"`

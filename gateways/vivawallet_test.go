@@ -9,7 +9,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 func vivaTestServer(t *testing.T) (*httptest.Server, *int, *int) {
@@ -51,14 +51,14 @@ func vivaTestServer(t *testing.T) (*httptest.Server, *int, *int) {
 					t.Errorf("preauth = %v want false", body["preauth"])
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"orderCode": 7271532565172601, "ErrorCode": 0, "Success": true,
+					"orderCode": 7271532565172601,
 				})
 			case "ORD-4":
 				if body["amount"].(float64) != 500 {
 					t.Errorf("amount = %v want 500", body["amount"])
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"orderCode": 7271532565172602, "ErrorCode": 0, "Success": true,
+					"orderCode": 7271532565172602,
 				})
 			default:
 				t.Errorf("unexpected merchantTrns = %v", body["merchantTrns"])
@@ -70,11 +70,11 @@ func vivaTestServer(t *testing.T) (*httptest.Server, *int, *int) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"orderCode": "ORD-3", "statusId": "F", "amount": 1234,
+				"orderCode": 6962462482972601, "merchantTrns": "ORD-3", "statusId": "F", "amount": 12.34,
 			})
 		case "/checkout/v2/transactions/bad-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"orderCode": "ORD-3", "statusId": "E", "amount": 1234,
+				"orderCode": 6962462482972601, "merchantTrns": "ORD-3", "statusId": "E", "amount": 12.34,
 			})
 		default:
 			http.NotFound(w, r)
@@ -235,7 +235,7 @@ func TestVivaRegistryAndFields(t *testing.T) {
 		t.Fatalf("Name = %q", g.Name())
 	}
 	fields := paygate.FieldsOf(g)
-	if len(fields) != 4 {
+	if len(fields) != 5 {
 		t.Fatalf("fields = %+v", fields)
 	}
 	for _, f := range fields {

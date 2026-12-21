@@ -3,6 +3,7 @@ package gateways
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,11 +11,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -24,26 +24,22 @@ import (
 
 // PaiementproGateway implements paygate.PaymentGateway for PaiementPro.
 type PaiementproGateway struct {
-	merchantID string
-	apiKey     string
-	mode       string
-	//             integration always calls the live PaiementPro host)
+	merchantID     string
+	callbackSecret string // signs the notification URL
 }
 
-// New constructs a PaiementproGateway from the merchant's stored settings.
+// NewPaiementpro constructs a PaiementproGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
-//	mode        — "sandbox" or "live"
-//	enabled     — "1" / "0"
+//	merchant_id      — PaiementPro merchant ID
+//	callback_secret  — any long random string; signs the notification URL
+//	api_key          — used in place of callback_secret when that is empty
 func NewPaiementpro(settings map[string]string) paygate.PaymentGateway {
-	g := &PaiementproGateway{mode: "sandbox"}
+	g := &PaiementproGateway{}
 	if settings != nil {
 		g.merchantID = settings["merchant_id"]
-		g.apiKey = settings["api_key"]
-		if m := settings["mode"]; m != "" {
-			g.mode = m
-		}
+		g.callbackSecret = firstNonEmpty(settings["callback_secret"], settings["api_key"])
 	}
 	return g
 }
@@ -65,7 +61,7 @@ func (g *PaiementproGateway) paiementproCall(ctx context.Context, path string, p
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("paiementpro: http: %w", err)
 	}
@@ -96,37 +92,39 @@ func (g *PaiementproGateway) CreateCheckout(ctx context.Context, order paygate.O
 		return "", fmt.Errorf("paiementpro: amount must be positive")
 	}
 
-	referenceNumber := "REF-" + strconv.FormatInt(time.Now().Unix(), 10)
+	if g.callbackSecret == "" {
+		return "", fmt.Errorf("paiementpro: callback_secret required")
+	}
+	if order.WebhookURL == "" {
+		return "", fmt.Errorf("paiementpro: webhook_url required")
+	}
+
+	referenceNumber := "REF-" + randomHex(8)
 	description := order.Description
 	if description == "" {
 		description = "Payment"
 	}
-	// rides in that URL's query string. Here the URLs come from the order.
-	notifyURL := order.WebhookURL
-	if notifyURL == "" {
-		notifyURL = order.RedirectURL
-	}
-	returnURL := order.RedirectURL
-	if returnURL == "" {
-		returnURL = notifyURL
-	}
-	amount, _ := order.Amount.Float64()
+	// The callback carries no signature, so the notification URL holds a token
+	// that only PaiementPro's server gets to see. It must not go into the
+	// return URL, which the customer can read.
+	notifyURL := addQuery(order.WebhookURL, "order_id", order.OrderID)
+	notifyURL = addQuery(notifyURL, "paygate_token", callbackToken(g.callbackSecret, "paiementpro", order.OrderID))
+	first, last := splitName(order.CustomerName)
 
 	payload := map[string]any{
 		"merchantId":          g.merchantID,
-		"amount":              amount,
+		"amount":              jsonAmount(order.Amount),
 		"description":         description,
 		"channel":             "CARD",
 		"countryCurrencyCode": order.Currency,
 		"referenceNumber":     referenceNumber,
 		"customerEmail":       order.CustomerEmail,
-		"customerFirstName":   order.CustomerName,
-		"customerLastname":    order.CustomerName, // API field name uses a lowercase n
-		"customerPhoneNumber": "",
+		"customerFirstName":   first,
+		"customerLastname":    firstNonEmpty(last, first), // API field name uses a lowercase n
+		"customerPhoneNumber": order.CustomerPhone,
 		"notificationURL":     notifyURL,
-		"returnURL":           returnURL,
-		// carry the order id so the callback can be mapped back to the order.
-		"returnContext": order.OrderID,
+		"returnURL":           firstNonEmpty(order.RedirectURL, order.WebhookURL),
+		"returnContext":       order.OrderID,
 	}
 
 	var out struct {
@@ -147,30 +145,20 @@ func (g *PaiementproGateway) CreateCheckout(ctx context.Context, order paygate.O
 	return out.URL, nil
 }
 
-// HandleWebhook parses the PaiementPro callback (form POST).
-//
-// success is decided solely
-// by the callback's responsecode == 0 (no server-to-server status call). The
-// is echoed via returnContext / order_id).
+// HandleWebhook parses the PaiementPro notification. The order id and its
+// token come from the query string of the notification URL, so the request must
+// be read with paygate.ReadWebhook (paygate.Handler does so).
 func (g *PaiementproGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
-	if g.merchantID == "" {
-		return paygate.OrderResult{}, fmt.Errorf("paiementpro: merchant_id required")
+	if g.callbackSecret == "" {
+		return paygate.OrderResult{}, fmt.Errorf("paiementpro: callback_secret required")
+	}
+	query := callbackQuery(headers)
+	orderID := query.Get("order_id")
+	if orderID == "" || !hmac.Equal([]byte(query.Get("paygate_token")),
+		[]byte(callbackToken(g.callbackSecret, "paiementpro", orderID))) {
+		return paygate.OrderResult{}, fmt.Errorf("paiementpro: callback token missing or wrong")
 	}
 	params := g.paiementproParams(payload)
-	if len(params) == 0 {
-		return paygate.OrderResult{}, fmt.Errorf("paiementpro: empty callback payload")
-	}
-
-	orderID := ""
-	for _, key := range []string{"order_id", "custom_data", "returnContext"} {
-		if v := params[key]; v != "" {
-			orderID = v
-			break
-		}
-	}
-	if orderID == "" {
-		return paygate.OrderResult{}, fmt.Errorf("paiementpro: order_id missing in callback")
-	}
 
 	// (loose numeric comparison, so "0"/"00" both succeed).
 	status := paygate.StatusFailed
@@ -193,9 +181,9 @@ func (g *PaiementproGateway) HandleWebhook(ctx context.Context, payload []byte, 
 	}, nil
 }
 
-// no public refund REST API; refunds are handled from the merchant portal.
+// Refund is not available: PaiementPro has no public refund API.
 func (g *PaiementproGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("paiementpro: refunds not supported")
+	return refundUnsupported("paiementpro")
 }
 
 // paiementproParams parses the callback payload as a form-encoded body

@@ -3,26 +3,23 @@ package gateways
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
 // Iyzipay (Turkey)
-// (RequestStringBuilder, RequestFormatter, HashGenerator,
-// HTTP client only — the PKI request strings and the IYZWS authorization
+// HTTP client only — hosted checkout form, signed with IYZWSv2.
 // ============================================================
 
 // IyzipayGateway implements paygate.PaymentGateway for Iyzipay.
@@ -39,7 +36,6 @@ type IyzipayGateway struct {
 //	api_key     — Iyzipay API key
 //	secret_key  — Iyzipay secret key
 //	mode        — "sandbox" or "live"
-//	enabled     — "1" / "0"
 func NewIyzipay(settings map[string]string) paygate.PaymentGateway {
 	g := &IyzipayGateway{mode: "sandbox"}
 	if settings != nil {
@@ -68,26 +64,6 @@ func (g *IyzipayGateway) iyzipayBase() string {
 	return iyzipayLiveAPIBase
 }
 
-// are appended as "key=value," (nested models and arrays contribute their
-// own bracketed PKI strings), the trailing comma is dropped and the result
-// is wrapped in square brackets.
-type iyzipayPKIBuilder struct{ parts []string }
-
-func (b *iyzipayPKIBuilder) append(key, value string) *iyzipayPKIBuilder {
-	b.parts = append(b.parts, key+"="+value)
-	return b
-}
-
-// with ", " and wrapped in "key=[...]".
-func (b *iyzipayPKIBuilder) appendArray(key string, items []string) *iyzipayPKIBuilder {
-	b.parts = append(b.parts, key+"=["+strings.Join(items, ", ")+"]")
-	return b
-}
-
-func (b *iyzipayPKIBuilder) String() string {
-	return "[" + strings.Join(b.parts, ",") + "]"
-}
-
 type iyzipayBuyer struct {
 	ID                  string `json:"id"`
 	Name                string `json:"name"`
@@ -104,40 +80,12 @@ type iyzipayBuyer struct {
 	IP                  string `json:"ip"`
 }
 
-func (b iyzipayBuyer) pkiString() string {
-	return (&iyzipayPKIBuilder{}).
-		append("id", b.ID).
-		append("name", b.Name).
-		append("surname", b.Surname).
-		append("identityNumber", b.IdentityNumber).
-		append("email", b.Email).
-		append("gsmNumber", b.GsmNumber).
-		append("registrationDate", b.RegistrationDate).
-		append("lastLoginDate", b.LastLoginDate).
-		append("registrationAddress", b.RegistrationAddress).
-		append("city", b.City).
-		append("country", b.Country).
-		append("zipCode", b.ZipCode).
-		append("ip", b.IP).
-		String()
-}
-
 type iyzipayAddress struct {
 	Address     string `json:"address"`
 	ZipCode     string `json:"zipCode"`
 	ContactName string `json:"contactName"`
 	City        string `json:"city"`
 	Country     string `json:"country"`
-}
-
-func (a iyzipayAddress) pkiString() string {
-	return (&iyzipayPKIBuilder{}).
-		append("address", a.Address).
-		append("zipCode", a.ZipCode).
-		append("contactName", a.ContactName).
-		append("city", a.City).
-		append("country", a.Country).
-		String()
 }
 
 // iyzipayBasketItem follows the SDK's BasketItem model
@@ -150,20 +98,11 @@ type iyzipayBasketItem struct {
 	ItemType  string `json:"itemType"`
 }
 
-func (i iyzipayBasketItem) pkiString() string {
-	return (&iyzipayPKIBuilder{}).
-		append("id", i.ID).
-		append("price", i.Price).
-		append("name", i.Name).
-		append("category1", i.Category1).
-		append("category2", i.Category2).
-		append("itemType", i.ItemType).
-		String()
-}
-
 // iyzipayCheckoutFormRequest is the JSON body of
 type iyzipayCheckoutFormRequest struct {
 	Locale              string              `json:"locale"`
+	ConversationID      string              `json:"conversationId"`
+	BasketID            string              `json:"basketId"`
 	Price               string              `json:"price"`
 	PaidPrice           string              `json:"paidPrice"`
 	PaymentGroup        string              `json:"paymentGroup"`
@@ -176,8 +115,8 @@ type iyzipayCheckoutFormRequest struct {
 	EnabledInstallments []int               `json:"enabledInstallments"`
 }
 
-// prices keep at least one decimal digit and lose trailing zeros
-// ("10" → "10.0", "10.50" → "10.5", "10.00" → "10.0").
+// iyzipayFormatPrice keeps at least one decimal digit and drops trailing zeros:
+// "10" → "10.0", "10.50" → "10.5".
 func iyzipayFormatPrice(d decimal.Decimal) string {
 	s := d.String()
 	if !strings.Contains(s, ".") {
@@ -190,42 +129,18 @@ func iyzipayFormatPrice(d decimal.Decimal) string {
 	return s
 }
 
-// derived from the current time, used as the x-iyzi-rnd header value.
-func iyzipayRandomString() string {
-	s := strconv.FormatInt(time.Now().UnixMicro(), 16)
-	for len(s) < 13 {
-		s = "0" + s
+// iyzipayCall performs one JSON POST signed with iyzico's IYZWSv2 scheme:
+//
+//	signature     = hex(HMAC-SHA256(randomKey + uri path + body, secretKey))
+//	Authorization = "IYZWSv2 " + base64("apiKey:..&randomKey:..&signature:..")
+func (g *IyzipayGateway) iyzipayCall(ctx context.Context, path string, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return fmt.Errorf("iyzipay: encode request: %w", err)
 	}
-	return s
-}
-
-// iyzipaySplitName follows the provider convention and uses the first word of
-// the customer name for both the buyer name and surname.
-func iyzipaySplitName(full string) (string, string) {
-	fields := strings.Fields(strings.TrimSpace(full))
-	if len(fields) == 0 {
-		return "", ""
-	}
-	return fields[0], fields[0]
-}
-
-// iyzipayCall performs one IYZWS-authenticated JSON POST against the Iyzipay
-//
-//	Authorization: IYZWS <apiKey>:<base64(sha1(apiKey + rnd + secretKey +
-//	                                   pkiRequestString))>
-//
-// x-iyzi-client-version identifies the client to the API
-//
-// where the pkiRequestString is the RequestStringBuilder output for the
-func (g *IyzipayGateway) iyzipayCall(ctx context.Context, path string, body []byte, pki string, out any) error {
-	rnd := iyzipayRandomString()
-	var buf bytes.Buffer
-	buf.WriteString(g.apiKey)
-	buf.WriteString(rnd)
-	buf.WriteString(g.secretKey)
-	buf.WriteString(pki)
-	digest := sha1.Sum(buf.Bytes())
-	auth := "IYZWS " + g.apiKey + ":" + base64.StdEncoding.EncodeToString(digest[:])
+	rnd := randomHex(8)
+	auth := "apiKey:" + g.apiKey + "&randomKey:" + rnd + "&signature:" +
+		hex.EncodeToString(hmacSHA256(g.secretKey, rnd+path+string(body)))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.iyzipayBase()+path, bytes.NewReader(body))
 	if err != nil {
@@ -233,21 +148,17 @@ func (g *IyzipayGateway) iyzipayCall(ctx context.Context, path string, body []by
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", auth)
+	req.Header.Set("Authorization", "IYZWSv2 "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	req.Header.Set("x-iyzi-rnd", rnd)
-	req.Header.Set("x-iyzi-client-version", "paygate-1.0")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("iyzipay: http: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	// The bundled SDK never checks HTTP codes, only the JSON "status" field;
-	// decode whatever came back and let the caller inspect it.
-	if out != nil && len(respBody) > 0 {
-		if err := json.Unmarshal(respBody, out); err != nil {
-			return fmt.Errorf("iyzipay: decode response (%s): %w", resp.Status, err)
-		}
+	// Errors are described in the JSON body whatever the HTTP status is.
+	if err := json.Unmarshal(respBody, out); err != nil {
+		return fmt.Errorf("iyzipay: decode response (%s): %w", resp.Status, err)
 	}
 	return nil
 }
@@ -269,31 +180,21 @@ func (g *IyzipayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 
 	price := iyzipayFormatPrice(order.Amount)
 
-	callbackURL := order.WebhookURL
-	if order.OrderID != "" {
-		sep := "?"
-		if strings.Contains(order.WebhookURL, "?") {
-			sep = "&"
-		}
-		callbackURL = order.WebhookURL + sep + "order_id=" + url.QueryEscape(order.OrderID) + "&return_type=success"
+	if order.CustomerEmail == "" {
+		return "", fmt.Errorf("iyzipay: customer email required")
 	}
-
-	// address, city, country, zipCode; ip comes from the request). The buyer
-	// id falls back to the order id because the Go Order carries no user id.
-	name, surname := iyzipaySplitName(order.CustomerName)
-	if name == "" {
-		name = "Customer"
-	}
-	if surname == "" {
-		surname = "Customer"
-	}
+	callbackURL := firstNonEmpty(order.WebhookURL, order.RedirectURL)
+	name, surname := splitName(firstNonEmpty(order.CustomerName, "Customer"))
+	surname = firstNonEmpty(surname, name)
+	// iyzico requires buyer details that paygate.Order does not carry, so
+	// these are placeholders.
 	buyer := iyzipayBuyer{
 		ID:                  order.OrderID,
 		Name:                name,
 		Surname:             surname,
 		IdentityNumber:      "11111111111",
 		Email:               order.CustomerEmail,
-		GsmNumber:           "+905555555555",
+		GsmNumber:           firstNonEmpty(order.CustomerPhone, "+905555555555"),
 		RegistrationDate:    "2023-04-21 15:12:09",
 		LastLoginDate:       "2023-03-05 12:43:35",
 		RegistrationAddress: "Default Address",
@@ -305,7 +206,7 @@ func (g *IyzipayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	address := iyzipayAddress{
 		Address:     "Default Address",
 		ZipCode:     "34000",
-		ContactName: name,
+		ContactName: firstNonEmpty(order.CustomerName, name),
 		City:        "Istanbul",
 		Country:     "Turkey",
 	}
@@ -324,6 +225,8 @@ func (g *IyzipayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 
 	body := iyzipayCheckoutFormRequest{
 		Locale:              "en",
+		ConversationID:      order.OrderID,
+		BasketID:            order.OrderID, // returned by the result API
 		Price:               price,
 		PaidPrice:           price,
 		PaymentGroup:        "PRODUCT",
@@ -335,25 +238,6 @@ func (g *IyzipayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 		Currency:            order.Currency,
 		EnabledInstallments: []int{1},
 	}
-	// PKI request string, in the exact field order of
-	pki := (&iyzipayPKIBuilder{}).
-		append("locale", body.Locale).
-		append("price", body.Price).
-		append("paymentGroup", body.PaymentGroup).
-		append("buyer", buyer.pkiString()).
-		append("shippingAddress", address.pkiString()).
-		append("billingAddress", address.pkiString()).
-		appendArray("basketItems", []string{item.pkiString()}).
-		append("callbackUrl", body.CallbackURL).
-		append("currency", body.Currency).
-		append("paidPrice", body.PaidPrice).
-		appendArray("enabledInstallments", []string{"1"}).
-		String()
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return "", fmt.Errorf("iyzipay: encode request: %w", err)
-	}
-
 	var out struct {
 		Status              string `json:"status"`
 		ErrorMessage        string `json:"errorMessage"`
@@ -361,7 +245,7 @@ func (g *IyzipayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 		CheckoutFormContent string `json:"checkoutFormContent"`
 		PaymentPageURL      string `json:"paymentPageUrl"`
 	}
-	if err := g.iyzipayCall(ctx, "/payment/iyzipos/checkoutform/initialize/auth/ecom", buf, pki, &out); err != nil {
+	if err := g.iyzipayCall(ctx, "/payment/iyzipos/checkoutform/initialize/auth/ecom", body, &out); err != nil {
 		return "", err
 	}
 	if out.Status != "success" {
@@ -378,13 +262,9 @@ func (g *IyzipayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	return out.PaymentPageURL, nil
 }
 
-// HandleWebhook retrieves the checkout-form result for the token Iyzipay
-// posts back to the callback URL.
-// POST /payment/iyzipos/checkoutform/auth/ecom/detail; the order is marked
-// succeeded only when status == "success" AND paymentStatus == "SUCCESS"
-// this adapter uses the token from the callback form, which is the
-// standard checkout-form flow (the token is verified against the API, not
-// the callback body).
+// HandleWebhook takes the token iyzico posts through the customer's browser
+// and fetches the result from the API, which supplies the status and our order
+// id (basketId).
 func (g *IyzipayGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.apiKey == "" || g.secretKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("iyzipay: api_key and secret_key required")
@@ -397,46 +277,46 @@ func (g *IyzipayGateway) HandleWebhook(ctx context.Context, payload []byte, head
 	if token == "" {
 		return paygate.OrderResult{}, fmt.Errorf("iyzipay: token missing in callback")
 	}
-	orderID := form.Get("order_id")
-
-	pki := (&iyzipayPKIBuilder{}).append("token", token).String()
-	buf, err := json.Marshal(map[string]string{"token": token})
-	if err != nil {
-		return paygate.OrderResult{}, err
-	}
 	var out struct {
-		Status        string `json:"status"`
-		PaymentStatus string `json:"paymentStatus"`
-		Token         string `json:"token"`
-		ErrorMessage  string `json:"errorMessage"`
+		Status           string     `json:"status"`
+		PaymentStatus    string     `json:"paymentStatus"`
+		ErrorMessage     string     `json:"errorMessage"`
+		BasketID         string     `json:"basketId"`
+		PaymentID        flexString `json:"paymentId"`
+		ItemTransactions []struct {
+			PaymentTransactionID flexString `json:"paymentTransactionId"`
+		} `json:"itemTransactions"`
 	}
-	if err := g.iyzipayCall(ctx, "/payment/iyzipos/checkoutform/auth/ecom/detail", buf, pki, &out); err != nil {
+	if err := g.iyzipayCall(ctx, "/payment/iyzipos/checkoutform/auth/ecom/detail",
+		map[string]string{"locale": "en", "token": token}, &out); err != nil {
 		return paygate.OrderResult{}, err
 	}
+	if out.PaymentStatus == "" || out.BasketID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("iyzipay: cannot verify payment: %s",
+			truncate(firstNonEmpty(out.ErrorMessage, "no payment status returned"), 300))
+	}
 
-	if orderID == "" {
-		orderID = token
+	status := paygate.StatusPending
+	switch out.PaymentStatus {
+	case "SUCCESS":
+		if out.Status == "success" {
+			status = paygate.StatusSucceeded
+		}
+	case "FAILURE":
+		status = paygate.StatusFailed
 	}
-	txnID := token
-	if out.Token != "" {
-		txnID = out.Token
-	}
-	status := paygate.StatusFailed
-	if out.Status == "success" && out.PaymentStatus == "SUCCESS" {
-		status = paygate.StatusSucceeded
+	txnID := string(out.PaymentID)
+	if len(out.ItemTransactions) > 0 {
+		// Refunds are made against the basket item, not the payment.
+		txnID = firstNonEmpty(string(out.ItemTransactions[0].PaymentTransactionID), txnID)
 	}
 	return paygate.OrderResult{
-		OrderID:       orderID,
-		PaymentStatus: status,
-		TransactionID: txnID,
-		RawResponse:   payload,
+		OrderID: out.BasketID, PaymentStatus: status, TransactionID: txnID, RawResponse: payload,
 	}, nil
 }
 
-// this ports the SDK's public refund endpoint: POST /payment/refund with
-// {locale, conversationId, paymentTransactionId, price, ip, currency},
-// signed with the same IYZWS scheme and the
-// conversationId, paymentTransactionId, price, ip, currency).
+// Refund issues a full or partial refund: POST /payment/refund.
+// order.TransactionID must be the id from the webhook result.
 func (g *IyzipayGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.apiKey == "" || g.secretKey == "" {
 		return fmt.Errorf("iyzipay: api_key and secret_key required")
@@ -459,23 +339,11 @@ func (g *IyzipayGateway) Refund(ctx context.Context, order paygate.Order, amount
 		"ip":                   ip,
 		"currency":             order.Currency,
 	}
-	pki := (&iyzipayPKIBuilder{}).
-		append("locale", body["locale"]).
-		append("conversationId", body["conversationId"]).
-		append("paymentTransactionId", body["paymentTransactionId"]).
-		append("price", body["price"]).
-		append("ip", body["ip"]).
-		append("currency", body["currency"]).
-		String()
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
 	var out struct {
 		Status       string `json:"status"`
 		ErrorMessage string `json:"errorMessage"`
 	}
-	if err := g.iyzipayCall(ctx, "/payment/refund", buf, pki, &out); err != nil {
+	if err := g.iyzipayCall(ctx, "/payment/refund", body, &out); err != nil {
 		return err
 	}
 	if out.Status != "success" {

@@ -7,10 +7,9 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 	"net/url"
 	"strings"
 	"testing"
@@ -63,32 +62,34 @@ func TestMidtransMapStatus(t *testing.T) {
 
 // --- Paytm callback checksum ----------------------------------------------
 
-func TestPaytmChecksum(t *testing.T) {
-	params := map[string]string{
-		"MID":       "MID123",
-		"ORDERID":   "ORD-1",
-		"TXNID":     "TXN456",
-		"STATUS":    "TXN_SUCCESS",
-		"TXNAMOUNT": "10.00",
-	}
-	key := "merchant-key"
-	got := paytmChecksum(params, key)
+const paytmTestKey = "0123456789abcdef"
 
-	// json.Marshal sorts map keys; recompute manually.
-	raw, _ := json.Marshal(params)
-	mac := hmac.New(sha256.New, []byte(key))
-	mac.Write(raw)
-	want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	if got != want {
-		t.Fatalf("paytmChecksum = %q, want %q", got, want)
+func paytmTestSign(t *testing.T, params map[string]string) string {
+	t.Helper()
+	sig, err := paytmSign(paytmJoinParams(params), paytmTestKey)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if paytmChecksum(params, "other") == got {
-		t.Fatal("different key produced same checksum")
+	return sig
+}
+
+func TestPaytmChecksum(t *testing.T) {
+	sig := paytmTestSign(t, map[string]string{"B": "2", "A": "1"})
+	if !paytmVerify("1|2", paytmTestKey, sig) {
+		t.Fatal("valid checksum rejected")
+	}
+	for _, bad := range []string{"", "AAAA", sig[:len(sig)-4] + "AAA="} {
+		if paytmVerify("1|2", paytmTestKey, bad) {
+			t.Fatalf("checksum %q accepted", bad)
+		}
+	}
+	if paytmVerify("1|3", paytmTestKey, sig) || paytmVerify("1|2", "fedcba9876543210", sig) {
+		t.Fatal("wrong data or key accepted")
 	}
 }
 
 func TestPaytmWebhookCallback(t *testing.T) {
-	g := NewPaytm(map[string]string{"merchant_key": "mk-1"}).(*PaytmGateway)
+	g := NewPaytm(map[string]string{"merchant_key": paytmTestKey}).(*PaytmGateway)
 	params := map[string]string{
 		"MID":       "MID123",
 		"ORDERID":   "ORD-PT-1",
@@ -101,7 +102,7 @@ func TestPaytmWebhookCallback(t *testing.T) {
 	for k, v := range params {
 		form.Set(k, v)
 	}
-	form.Set("CHECKSUMHASH", paytmChecksum(params, "mk-1"))
+	form.Set("CHECKSUMHASH", paytmTestSign(t, params))
 
 	res, err := g.HandleWebhook(context.Background(), []byte(form.Encode()), http.Header{})
 	if err != nil {
@@ -117,7 +118,7 @@ func TestPaytmWebhookCallback(t *testing.T) {
 		bad.Set(k, v)
 	}
 	bad.Set("TXNAMOUNT", "1.00")
-	bad.Set("CHECKSUMHASH", paytmChecksum(params, "mk-1"))
+	bad.Set("CHECKSUMHASH", paytmTestSign(t, params))
 	if _, err := g.HandleWebhook(context.Background(), []byte(bad.Encode()), http.Header{}); err == nil {
 		t.Fatal("tampered amount accepted")
 	}
@@ -149,7 +150,7 @@ func TestCashfreeVerifySignature(t *testing.T) {
 	if g.cashfreeVerifySignature(form, base64.StdEncoding.EncodeToString([]byte("nope"))) {
 		t.Fatal("garbage signature accepted")
 	}
-	if g.cashfreeVerifySignature(form, paytmChecksum(map[string]string{"x": "y"}, "cf-secret")) {
+	if g.cashfreeVerifySignature(form, hex.EncodeToString(hmacSHA256("cf-secret", "x"))) {
 		t.Fatal("wrong scheme accepted")
 	}
 }

@@ -2,6 +2,7 @@ package gateways
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,7 +11,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -32,9 +33,7 @@ type AamarpayGateway struct {
 //	store_id      — Aamarpay store ID
 //	signature_key — Aamarpay signature key
 //
-// mode — "sandbox" or "live"
-//
-//	enabled       — "1" / "0"
+//	mode          — "sandbox" or "live"
 func NewAamarpay(settings map[string]string) paygate.PaymentGateway {
 	g := &AamarpayGateway{mode: "sandbox"}
 	if settings != nil {
@@ -64,21 +63,8 @@ func (g *AamarpayGateway) aamarpayHost() string {
 	return aamarpaySandboxHost
 }
 
-// URLs).
-func aamarpayCallbackURL(base, returnType string) string {
-	if base == "" {
-		return ""
-	}
-	sep := "?"
-	if strings.Contains(base, "?") {
-		sep = "&"
-	}
-	return base + sep + "return_type=" + returnType
-}
-
-// returns the checkout URL built from the returned redirect path.
-//
-// redirect host.
+// CreateCheckout registers the payment and returns the URL of its hosted page.
+// aamarPay sends the customer's browser to the webhook URL with a POST.
 func (g *AamarpayGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.storeID == "" || g.signatureKey == "" {
 		return "", fmt.Errorf("aamarpay: store_id and signature_key required")
@@ -87,11 +73,11 @@ func (g *AamarpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		return "", fmt.Errorf("aamarpay: amount must be positive")
 	}
 	host := g.aamarpayHost()
+	callback := firstNonEmpty(order.WebhookURL, order.RedirectURL)
 
-	// along as a plain form field (no hashing on the request).
 	form := url.Values{}
 	form.Set("store_id", g.storeID)
-	form.Set("amount", order.Amount.String())
+	form.Set("amount", order.Amount.StringFixed(2))
 	form.Set("payment_type", "")
 	form.Set("currency", order.Currency)
 	form.Set("tran_id", order.OrderID)
@@ -103,10 +89,10 @@ func (g *AamarpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	form.Set("cus_state", "")
 	form.Set("cus_postcode", "")
 	form.Set("cus_country", "")
-	form.Set("cus_phone", "1234567890")
-	form.Set("success_url", aamarpayCallbackURL(order.WebhookURL, "success"))
-	form.Set("fail_url", aamarpayCallbackURL(order.WebhookURL, "fail"))
-	form.Set("cancel_url", aamarpayCallbackURL(order.WebhookURL, "cancel"))
+	form.Set("cus_phone", firstNonEmpty(order.CustomerPhone, "1234567890"))
+	form.Set("success_url", callback)
+	form.Set("fail_url", callback)
+	form.Set("cancel_url", callback)
 	form.Set("signature_key", g.signatureKey)
 	form.Set("desc", order.Description)
 
@@ -115,7 +101,7 @@ func (g *AamarpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		return "", fmt.Errorf("aamarpay: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return "", fmt.Errorf("aamarpay: http: %w", err)
 	}
@@ -125,24 +111,25 @@ func (g *AamarpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		return "", fmt.Errorf("aamarpay: API returned %s: %s", resp.Status, truncate(string(body), 300))
 	}
 
-	// backslashes then quotes from the quoted redirect path.
+	// The reply is a JSON-quoted path such as "\/paynow.php?track=AAM123".
 	path := strings.TrimSpace(string(body))
 	path = strings.ReplaceAll(path, "\\", "")
 	path = strings.ReplaceAll(path, "\"", "")
 	path = strings.Trim(strings.TrimSpace(path), "/")
-	if path == "" {
-		return "", fmt.Errorf("aamarpay: empty response from Aamarpay")
+	if !strings.Contains(path, "track=") {
+		return "", fmt.Errorf("aamarpay: request refused: %s", truncate(path, 300))
 	}
 	return host + "/" + path, nil
 }
 
-// HandleWebhook parses the form-encoded POST callback from Aamarpay.
+// HandleWebhook takes only the order id from the callback. The callback is
+// not signed, so the outcome comes from aamarPay's transaction check API:
 //
-// callback (fields include pay_status, mer_txnid, pg_txnid, amount) to the
-// payment succeeded, fail/cancel mark it failed) and performs no signature
-// verification on the callback, so neither do we (the signature_key only
-// authenticates the checkout request).
+//	GET /api/v1/trxcheck/request.php?request_id={order id}&type=json
 func (g *AamarpayGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
+	if g.storeID == "" || g.signatureKey == "" {
+		return paygate.OrderResult{}, fmt.Errorf("aamarpay: store_id and signature_key required")
+	}
 	form, err := url.ParseQuery(string(payload))
 	if err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("aamarpay: invalid callback payload: %w", err)
@@ -152,21 +139,47 @@ func (g *AamarpayGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 		return paygate.OrderResult{}, fmt.Errorf("aamarpay: missing mer_txnid in callback")
 	}
 
-	// gateway reports the same outcome in pay_status (SUCCESS/FAILED/CANCELLED),
-	// which is what the POST body carries.
-	status := paygate.StatusFailed
-	if form.Get("return_type") == "success" || strings.EqualFold(form.Get("pay_status"), "SUCCESS") {
-		status = paygate.StatusSucceeded
+	query := url.Values{
+		"request_id": {orderID}, "store_id": {g.storeID},
+		"signature_key": {g.signatureKey}, "type": {"json"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		g.aamarpayHost()+"/api/v1/trxcheck/request.php?"+query.Encode(), nil)
+	if err != nil {
+		return paygate.OrderResult{}, fmt.Errorf("aamarpay: %w", err)
+	}
+	resp, err := doHTTP(req)
+	if err != nil {
+		return paygate.OrderResult{}, fmt.Errorf("aamarpay: http: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return paygate.OrderResult{}, fmt.Errorf("aamarpay: API returned %s: %s", resp.Status, truncate(string(body), 300))
+	}
+	var check struct {
+		TxnID     flexString `json:"pg_txnid"`
+		OrderID   flexString `json:"mer_txnid"`
+		PayStatus string     `json:"pay_status"`
+	}
+	if err := json.Unmarshal(body, &check); err != nil {
+		return paygate.OrderResult{}, fmt.Errorf("aamarpay: decode response: %w", err)
+	}
+	if string(check.OrderID) != orderID {
+		return paygate.OrderResult{}, fmt.Errorf("aamarpay: transaction %s not found", truncate(orderID, 50))
 	}
 
-	txnID := form.Get("pg_txnid")
-	if txnID == "" {
-		txnID = orderID
+	status := paygate.StatusPending
+	switch strings.ToLower(check.PayStatus) {
+	case "successful":
+		status = paygate.StatusSucceeded
+	case "failed", "canceled", "cancelled", "expired":
+		status = paygate.StatusFailed
 	}
 	return paygate.OrderResult{
 		OrderID:       orderID,
 		PaymentStatus: status,
-		TransactionID: txnID,
+		TransactionID: firstNonEmpty(string(check.TxnID), orderID),
 		RawResponse:   payload,
 	}, nil
 }
@@ -174,7 +187,7 @@ func (g *AamarpayGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 // Refund — Aamarpay exposes no refund API; refunds are
 // processed manually from the merchant dashboard.
 func (g *AamarpayGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("aamarpay: refunds not supported")
+	return refundUnsupported("aamarpay")
 }
 
 func init() {

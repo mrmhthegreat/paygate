@@ -3,7 +3,6 @@ package gateways
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,7 +15,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -27,9 +26,8 @@ import (
 
 // StripeGateway implements paygate.PaymentGateway for Stripe.
 type StripeGateway struct {
-	secretKey      string // sk_live_... or sk_test_...
-	publishableKey string // pk_live_... or pk_test_...
-	webhookSecret  string // whsec_... — signs the Stripe-Signature header
+	secretKey     string // sk_live_... or sk_test_...
+	webhookSecret string // whsec_... — signs the Stripe-Signature header
 }
 
 // NewStripe constructs a StripeGateway from the merchant's stored settings.
@@ -37,14 +35,11 @@ type StripeGateway struct {
 // Settings keys:
 //
 //	secret_key        — Stripe secret key
-//	publishable_key   — Stripe publishable key
 //	webhook_secret    — Stripe webhook signing secret
-//	enabled           — "1" / "0"
 func NewStripe(settings map[string]string) paygate.PaymentGateway {
 	g := &StripeGateway{}
 	if settings != nil {
 		g.secretKey = settings["secret_key"]
-		g.publishableKey = settings["publishable_key"]
 		g.webhookSecret = settings["webhook_secret"]
 	}
 	return g
@@ -55,21 +50,28 @@ func (g *StripeGateway) Name() string { return "stripe" }
 // stripeAPIBase is overridable for tests.
 var stripeAPIBase = "https://api.stripe.com"
 
-var zeroDecimalCurrencies = map[string]bool{
-	"MGA": true, "BIF": true, "CLP": true, "PYG": true, "DJF": true, "RWF": true,
-	"GNF": true, "UGX": true, "JPY": true, "VND": true, "VUV": true, "XAF": true,
-	"KMF": true, "KRW": true, "XOF": true, "XPF": true, "BRL": true,
+// stripeZeroDecimalCurrencies is Stripe's own list, which differs from ISO
+// 4217: ISK and UGX are charged as if they had two decimals.
+var stripeZeroDecimalCurrencies = map[string]bool{
+	"BIF": true, "CLP": true, "DJF": true, "GNF": true, "JPY": true, "KMF": true,
+	"KRW": true, "MGA": true, "PYG": true, "RWF": true, "VND": true, "VUV": true,
+	"XAF": true, "XOF": true, "XPF": true,
+}
+
+var stripeThreeDecimalCurrencies = map[string]bool{
+	"BHD": true, "JOD": true, "KWD": true, "OMR": true, "TND": true,
 }
 
 // stripeAmount converts a decimal amount to Stripe's smallest-unit integer.
 func stripeAmount(amount decimal.Decimal, currency string) int64 {
-	if zeroDecimalCurrencies[strings.ToUpper(currency)] {
-		f, _ := amount.Float64()
-		return int64(f)
+	switch c := strings.ToUpper(currency); {
+	case stripeZeroDecimalCurrencies[c]:
+		return amount.Round(0).IntPart()
+	case stripeThreeDecimalCurrencies[c]:
+		// Stripe requires the last digit to be 0.
+		return amount.Round(2).Shift(3).IntPart()
 	}
-	cents := amount.Mul(decimal.NewFromInt(100))
-	f, _ := cents.Float64()
-	return int64(f + 0.5)
+	return amount.Shift(2).Round(0).IntPart()
 }
 
 // CreateCheckout initiates a Stripe Checkout Session and returns its hosted
@@ -91,6 +93,9 @@ func (g *StripeGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("stripe: amount must be positive")
 	}
+	if order.Currency == "" {
+		return "", fmt.Errorf("stripe: currency required")
+	}
 	successURL := order.RedirectURL
 	if successURL == "" {
 		successURL = order.WebhookURL
@@ -106,13 +111,14 @@ func (g *StripeGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 		form.Set("customer_email", order.CustomerEmail)
 	}
 	form.Set("metadata[order_id]", order.OrderID)
+	// Also on the payment itself, so that payment and refund events (which do
+	// not mention the session) can be matched to the order.
+	form.Set("payment_intent_data[metadata][order_id]", order.OrderID)
 	form.Set("line_items[0][quantity]", "1")
 	form.Set("line_items[0][price_data][currency]", strings.ToLower(order.Currency))
 	form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(stripeAmount(order.Amount, order.Currency), 10))
-	form.Set("line_items[0][price_data][product_data][name]", order.Description)
-	if order.Description != "" {
-		form.Set("line_items[0][price_data][product_data][description]", order.Description)
-	}
+	form.Set("line_items[0][price_data][product_data][name]",
+		firstNonEmpty(order.Description, "Order "+order.OrderID))
 
 	var out struct {
 		ID    string `json:"id"`
@@ -142,10 +148,11 @@ type stripeEvent struct {
 
 // stripeEventObject is event.Data.Object.
 type stripeEventObject struct {
+	ID                string `json:"id"`
+	Object            string `json:"object"`
+	PaymentStatus     string `json:"payment_status"`
 	ClientReferenceID string `json:"client_reference_id"`
 	PaymentIntent     string `json:"payment_intent"`
-	AmountTotal       int64  `json:"amount_total"`
-	Currency          string `json:"currency"`
 	Status            string `json:"status"`
 	Metadata          struct {
 		OrderID string `json:"order_id"`
@@ -185,20 +192,39 @@ func (g *StripeGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 		orderID = obj.Metadata.OrderID
 	}
 
+	transactionID := obj.PaymentIntent
+	if transactionID == "" && obj.Object == "payment_intent" {
+		transactionID = obj.ID
+	}
+
 	status := paygate.StatusPending
 	switch event.Type {
-	case "checkout.session.completed", "payment_intent.succeeded":
+	case "checkout.session.completed":
+		// Bank debits and vouchers complete the session before the money
+		// arrives; async_payment_succeeded follows.
+		if obj.PaymentStatus != "unpaid" {
+			status = paygate.StatusSucceeded
+		}
+	case "checkout.session.async_payment_succeeded", "payment_intent.succeeded":
 		status = paygate.StatusSucceeded
-	case "payment_intent.payment_failed", "checkout.session.expired":
+	case "payment_intent.payment_failed", "checkout.session.expired",
+		"checkout.session.async_payment_failed":
 		status = paygate.StatusFailed
-	case "charge.refunded", "refund.updated":
+	case "charge.refunded":
 		status = paygate.StatusRefunded
+	case "refund.created", "refund.updated", "charge.refund.updated":
+		if obj.Status == "succeeded" {
+			status = paygate.StatusRefunded
+		}
+	}
+	if orderID == "" && transactionID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("stripe: %s has no order id: %w", event.Type, paygate.ErrIgnored)
 	}
 
 	return paygate.OrderResult{
 		OrderID:       orderID,
 		PaymentStatus: status,
-		TransactionID: obj.PaymentIntent,
+		TransactionID: transactionID,
 		RawResponse:   payload,
 	}, nil
 }
@@ -276,7 +302,7 @@ func stripeCall(ctx context.Context, method, path, key string, form url.Values, 
 	if form != nil && method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("stripe: http: %w", err)
 	}
@@ -293,10 +319,12 @@ func stripeCall(ctx context.Context, method, path, key string, form url.Values, 
 	return nil
 }
 
-// verifyStripeSignature validates the Stripe-Signature header:
-// signedPayload = "{t}\n{body}"; HMAC-SHA256(secret, signedPayload) == v1.
+// verifyStripeSignature validates the Stripe-Signature header: one of the v1
+// values must equal HMAC-SHA256(secret, "{t}.{body}"). There are several
+// while a signing secret is being rolled.
 func verifyStripeSignature(payload []byte, header, secret string) error {
-	var timestamp, v1 string
+	var timestamp string
+	var signatures []string
 	for _, part := range strings.Split(header, ",") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) != 2 {
@@ -306,23 +334,25 @@ func verifyStripeSignature(payload []byte, header, secret string) error {
 		case "t":
 			timestamp = kv[1]
 		case "v1":
-			v1 = kv[1]
+			signatures = append(signatures, kv[1])
 		}
 	}
-	if timestamp == "" || v1 == "" {
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || len(signatures) == 0 {
 		return fmt.Errorf("stripe: malformed Stripe-Signature header")
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(timestamp))
-	mac.Write([]byte("\n"))
-	mac.Write(payload)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(expected), []byte(v1)) {
+	expected := hex.EncodeToString(hmacSHA256(secret, timestamp+"."+string(payload)))
+	matched := false
+	for _, sig := range signatures {
+		if hmac.Equal([]byte(expected), []byte(sig)) {
+			matched = true
+		}
+	}
+	if !matched {
 		return fmt.Errorf("stripe: webhook signature mismatch")
 	}
-	// Replay protection: reject events older than 5 minutes.
-	ts, err := strconv.ParseInt(timestamp, 10, 64)
-	if err == nil && time.Since(time.Unix(ts, 0)) > 5*time.Minute {
+	// Replay protection.
+	if nowFunc().Sub(time.Unix(ts, 0)) > 5*time.Minute {
 		return fmt.Errorf("stripe: webhook timestamp too old")
 	}
 	return nil

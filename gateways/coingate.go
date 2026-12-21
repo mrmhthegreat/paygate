@@ -11,7 +11,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -23,20 +23,22 @@ import (
 type CoingateGateway struct {
 	apiKey string
 	mode   string // "sandbox" or "live"
+
+	receiveCurrency string // settlement currency
 }
 
 // NewCoingate constructs a CoingateGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
-// api_key — CoinGate API token
-// mode — "sandbox" or "live"
-//
-//	enabled  — "1" / "0"
+//	api_key           — CoinGate API token
+//	mode              — "sandbox" or "live"
+//	receive_currency  — settlement currency (default: keep the crypto)
 func NewCoingate(settings map[string]string) paygate.PaymentGateway {
 	g := &CoingateGateway{mode: "sandbox"}
 	if settings != nil {
 		g.apiKey = settings["api_key"]
+		g.receiveCurrency = settings["receive_currency"]
 		if m := settings["mode"]; m != "" {
 			g.mode = m
 		}
@@ -82,13 +84,13 @@ func (g *CoingateGateway) coingateCall(ctx context.Context, method, path string,
 	if form != nil && method != http.MethodGet {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("coingate: http: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode >= 400 {
 		return fmt.Errorf("coingate: API returned %s: %s", resp.Status, truncate(string(respBody), 300))
 	}
 	if out != nil && len(respBody) > 0 {
@@ -112,16 +114,7 @@ func (g *CoingateGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		return "", fmt.Errorf("coingate: amount must be positive")
 	}
 
-	// success_url so the status handler can find the order again; the
-	// cancel_url and callback_url both point at the plain status route.
-	successURL := order.WebhookURL
-	if order.OrderID != "" {
-		sep := "?"
-		if strings.Contains(order.WebhookURL, "?") {
-			sep = "&"
-		}
-		successURL += sep + "order_id=" + url.QueryEscape(order.OrderID) + "&return_type=success"
-	}
+	returnURL := firstNonEmpty(order.RedirectURL, order.WebhookURL)
 
 	title := order.Description
 	if title == "" {
@@ -131,15 +124,14 @@ func (g *CoingateGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	form.Set("order_id", order.OrderID)
 	form.Set("price_amount", order.Amount.Round(2).String())
 	form.Set("price_currency", order.Currency)
+	form.Set("receive_currency", firstNonEmpty(g.receiveCurrency, "DO_NOT_CONVERT"))
 	form.Set("title", title)
 	form.Set("description", title)
 	form.Set("callback_url", order.WebhookURL)
-	form.Set("cancel_url", order.WebhookURL)
-	form.Set("success_url", successURL)
+	form.Set("cancel_url", returnURL)
+	form.Set("success_url", returnURL)
 
 	var out struct {
-		ID         string `json:"id"`
-		Status     string `json:"status"`
 		PaymentURL string `json:"payment_url"`
 	}
 	if err := g.coingateCall(ctx, http.MethodPost, "/v2/orders", form, &out); err != nil {
@@ -151,52 +143,55 @@ func (g *CoingateGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	return out.PaymentURL, nil
 }
 
-// HandleWebhook parses CoinGate's form-encoded callback / success redirect
-// and confirms the order status.
-// accepts status "paid" or "confirming". This adapter does the same whenever
-// the CoinGate order id is available, so the trusted status always comes
-// from the authenticated API rather than the callback body.
+// HandleWebhook takes only the CoinGate order id from the callback, which is
+// not signed, and reads the status and order id back from the API.
 func (g *CoingateGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
-	form, err := url.ParseQuery(string(payload))
-	if err != nil {
-		return paygate.OrderResult{}, fmt.Errorf("coingate: invalid callback payload: %w", err)
+	if g.apiKey == "" {
+		return paygate.OrderResult{}, fmt.Errorf("coingate: api_key required")
 	}
-	orderID := form.Get("order_id")
-	txnID := form.Get("id")
-	status := form.Get("status")
-
-	if txnID != "" && g.apiKey != "" {
-		var fetched struct {
-			Status string `json:"status"`
+	var callback struct {
+		ID flexString `json:"id"`
+	}
+	if json.Unmarshal(payload, &callback) != nil {
+		form, err := url.ParseQuery(string(payload))
+		if err != nil {
+			return paygate.OrderResult{}, fmt.Errorf("coingate: invalid callback payload: %w", err)
 		}
-		if err := g.coingateCall(ctx, http.MethodGet, "/v2/orders/"+url.PathEscape(txnID), nil, &fetched); err == nil && fetched.Status != "" {
-			status = fetched.Status
-		}
+		callback.ID = flexString(form.Get("id"))
+	}
+	txnID := string(callback.ID)
+	if txnID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("coingate: order id missing in callback")
+	}
+	var fetched struct {
+		Status  string     `json:"status"`
+		OrderID flexString `json:"order_id"`
+	}
+	if err := g.coingateCall(ctx, http.MethodGet, "/v2/orders/"+url.PathEscape(txnID), nil, &fetched); err != nil {
+		return paygate.OrderResult{}, err
+	}
+	if fetched.OrderID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("coingate: order %s has no order id: %w", txnID, paygate.ErrIgnored)
 	}
 
-	result := paygate.OrderResult{
-		OrderID:       orderID,
-		TransactionID: txnID,
-		RawResponse:   payload,
+	// "confirming" is still pending: the transfer can fail to confirm.
+	status := paygate.StatusPending
+	switch strings.ToLower(fetched.Status) {
+	case "paid":
+		status = paygate.StatusSucceeded
+	case "refunded", "partially_refunded":
+		status = paygate.StatusRefunded
+	case "canceled", "cancelled", "invalid", "expired":
+		status = paygate.StatusFailed
 	}
-	switch strings.ToLower(status) {
-	case "paid", "confirming":
-		result.PaymentStatus = paygate.StatusSucceeded
-	case "refunded":
-		result.PaymentStatus = paygate.StatusRefunded
-	case "cancelled", "canceled", "invalid", "expired":
-		result.PaymentStatus = paygate.StatusFailed
-	default:
-		// "new" and unknown statuses stay pending — the crypto payment is
-		// still processing
-		result.PaymentStatus = paygate.StatusPending
-	}
-	return result, nil
+	return paygate.OrderResult{
+		OrderID: string(fetched.OrderID), PaymentStatus: status, TransactionID: txnID, RawResponse: payload,
+	}, nil
 }
 
-// no refund logic; refunds are handled from the CoinGate merchant dashboard.
+// Refund is not available: refunds are made from the CoinGate dashboard.
 func (g *CoingateGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("coingate: refunds not supported")
+	return refundUnsupported("coingate")
 }
 
 func init() {

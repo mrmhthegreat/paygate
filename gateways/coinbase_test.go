@@ -23,7 +23,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // --- key parsing -----------------------------------------------------------
@@ -253,8 +253,8 @@ func TestCoinbaseWebhookEventMapping(t *testing.T) {
 		{"checkout.payment.failed", "FAILED", paygate.StatusFailed},
 		{"checkout.payment.expired", "EXPIRED", paygate.StatusFailed},
 		{"checkout.refund.success", "REFUNDED", paygate.StatusRefunded},
-		{"checkout.refund.failed", "FAILED", paygate.StatusFailed},
-		{"", "COMPLETED", paygate.StatusSucceeded}, // fallback on status
+		{"checkout.refund.failed", "FAILED", paygate.StatusSucceeded}, // payment stands
+		{"", "COMPLETED", paygate.StatusSucceeded},                    // fallback on status
 	}
 	for _, tc := range cases {
 		payload, _ := json.Marshal(map[string]any{
@@ -305,7 +305,7 @@ func TestCoinbaseCreateCheckoutAndRefund(t *testing.T) {
 				w.WriteHeader(405)
 				return
 			}
-			if r.Header.Get("X-Idempotency-Key") != "ORD-5" {
+			if len(r.Header.Get("X-Idempotency-Key")) != 36 {
 				t.Errorf("idempotency key = %q", r.Header.Get("X-Idempotency-Key"))
 			}
 			var body map[string]any

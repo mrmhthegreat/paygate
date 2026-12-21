@@ -16,13 +16,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -88,18 +89,6 @@ func NewCoinbase(settings map[string]string) paygate.PaymentGateway {
 }
 
 func (g *CoinbaseGateway) Name() string { return "coinbase" }
-
-// Fields declares the settings this gateway needs, so hosts can render
-// their settings UI dynamically.
-func (g *CoinbaseGateway) Fields() []paygate.Field {
-	return []paygate.Field{
-		{Name: "api_key", Label: "CDP API Key Name"},
-		{Name: "api_secret", Label: "CDP Private Key (PEM or base64)", Secret: true},
-		{Name: "webhook_secret", Label: "Webhook Secret", Secret: true},
-		{Name: "mode", Label: "Mode (live or sandbox)"},
-		{Name: "network", Label: "Network (default base)"},
-	}
-}
 
 // coinbaseAPIHost is the REST host (sandbox adds a path prefix).
 var coinbaseAPIHost = "https://business.coinbase.com"
@@ -250,8 +239,9 @@ func (g *CoinbaseGateway) buildCoinbaseJWT(method, host, path string) (string, e
 // must match method+host+path exactly, so the path is passed unescaped.
 // When idempotencyKey is non-empty the X-Idempotency-Key header is set.
 func (g *CoinbaseGateway) coinbaseCall(ctx context.Context, method, path, idempotencyKey string, in any, out any) error {
-	// Host without scheme, as used in the uri claim.
-	host := strings.TrimPrefix(strings.TrimPrefix(coinbaseAPIHost, "https://"), "http://")
+	// Host without scheme, as used in the uri claim. In sandbox mode it
+	// includes the /sandbox prefix, because the claim must match the full path.
+	host := strings.TrimPrefix(strings.TrimPrefix(g.apiBase(), "https://"), "http://")
 	token, err := g.buildCoinbaseJWT(method, host, path)
 	if err != nil {
 		return err
@@ -276,7 +266,7 @@ func (g *CoinbaseGateway) coinbaseCall(ctx context.Context, method, path, idempo
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("coinbase: http: %w", err)
 	}
@@ -291,6 +281,15 @@ func (g *CoinbaseGateway) coinbaseCall(ctx context.Context, method, path, idempo
 		}
 	}
 	return nil
+}
+
+// coinbaseIdempotencyKey derives a UUID from the order, so that creating the
+// same checkout again returns the first one. The API requires a v4 UUID.
+func coinbaseIdempotencyKey(order paygate.Order) string {
+	b := sha256.Sum256([]byte(order.OrderID + "|" + order.Amount.String() + "|" + order.Currency))
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // coinbaseAmount renders a decimal as the API's amount string (2 decimals).
@@ -337,9 +336,7 @@ func (g *CoinbaseGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		URL    string `json:"url"`
 		Status string `json:"status"`
 	}
-	// X-Idempotency-Key keeps retry-safe checkout creation; the order id is
-	// a stable natural key.
-	if err := g.coinbaseCall(ctx, http.MethodPost, "/api/v1/checkouts", order.OrderID, payload, &out); err != nil {
+	if err := g.coinbaseCall(ctx, http.MethodPost, "/api/v1/checkouts", coinbaseIdempotencyKey(order), payload, &out); err != nil {
 		return "", err
 	}
 	if out.URL == "" {
@@ -447,7 +444,7 @@ func verifyCoinbaseWebhookSignature(payload []byte, header, secret string, heade
 //	checkout.payment.failed   → failed
 //	checkout.payment.expired  → failed
 //	checkout.refund.success   → refunded
-//	checkout.refund.failed    → failed
+//	checkout.refund.failed    → succeeded (the payment still stands)
 func (g *CoinbaseGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	sigHeader := headers.Get("X-Webhook-Signature")
 	if sigHeader == "" {
@@ -476,7 +473,8 @@ func (g *CoinbaseGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 	case "checkout.refund.success":
 		status = paygate.StatusRefunded
 	case "checkout.refund.failed":
-		status = paygate.StatusFailed
+		// The refund failed, so the payment still stands.
+		status = paygate.StatusSucceeded
 	default:
 		// Unknown event type: fall back to the checkout status field.
 		switch event.Status {
@@ -513,10 +511,7 @@ func (g *CoinbaseGateway) Refund(ctx context.Context, order paygate.Order, amoun
 	if amount.LessThanOrEqual(decimal.Zero) {
 		return fmt.Errorf("coinbase: refund amount must be positive (minimum 0.01)")
 	}
-	reason := "Refund for order " + order.OrderID
-	if len(reason) > 500 {
-		reason = reason[:500]
-	}
+	reason := clip("Refund for order "+order.OrderID, 500)
 	payload := map[string]any{
 		"amount":   coinbaseAmount(amount),
 		"currency": order.Currency,
@@ -528,7 +523,7 @@ func (g *CoinbaseGateway) Refund(ctx context.Context, order paygate.Order, amoun
 			Status string `json:"status"`
 		} `json:"refund"`
 	}
-	if err := g.coinbaseCall(ctx, http.MethodPost, "/api/v1/checkouts/"+checkoutID+"/refund", "", payload, &out); err != nil {
+	if err := g.coinbaseCall(ctx, http.MethodPost, "/api/v1/checkouts/"+url.PathEscape(checkoutID)+"/refund", "", payload, &out); err != nil {
 		return err
 	}
 	if out.Refund.ID == "" {

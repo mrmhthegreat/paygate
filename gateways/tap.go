@@ -12,7 +12,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -22,8 +22,7 @@ import (
 
 // TapGateway implements paygate.PaymentGateway for Tap.
 type TapGateway struct {
-	secretKey      string // sk_live_... / sk_test_...
-	publishableKey string // pk_live_... / pk_test_...
+	secretKey string // sk_live_... / sk_test_...
 }
 
 // NewTap constructs a TapGateway from the merchant's stored settings.
@@ -31,13 +30,10 @@ type TapGateway struct {
 // Settings keys:
 //
 //	secret_key      — Tap secret key
-//	publishable_key — Tap publishable key
-//	enabled         — "1" / "0"
 func NewTap(settings map[string]string) paygate.PaymentGateway {
 	g := &TapGateway{}
 	if settings != nil {
 		g.secretKey = settings["secret_key"]
-		g.publishableKey = settings["publishable_key"]
 	}
 	return g
 }
@@ -66,7 +62,7 @@ func (g *TapGateway) tapCall(ctx context.Context, method, path string, body any,
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("tap: http: %w", err)
 	}
@@ -131,10 +127,7 @@ func (g *TapGateway) CreateCheckout(ctx context.Context, order paygate.Order) (s
 		postURL = order.RedirectURL
 	}
 	// Tap receipt shows a proper last name as well.
-	firstName, lastName := order.CustomerName, ""
-	if i := strings.IndexAny(order.CustomerName, " \t"); i > 0 {
-		firstName, lastName = order.CustomerName[:i], order.CustomerName[i+1:]
-	}
+	firstName, lastName := splitName(order.CustomerName)
 
 	var payload struct {
 		Amount       json.RawMessage `json:"amount"`
@@ -240,7 +233,7 @@ func (g *TapGateway) HandleWebhook(ctx context.Context, payload []byte, headers 
 	switch strings.ToUpper(charge.Status) {
 	case "CAPTURED":
 		status = paygate.StatusSucceeded
-	case "DECLINED", "FAILED":
+	case "DECLINED", "FAILED", "CANCELLED", "ABANDONED", "TIMEDOUT", "RESTRICTED", "VOID":
 		status = paygate.StatusFailed
 	}
 	orderID := charge.Reference.Order
@@ -249,6 +242,9 @@ func (g *TapGateway) HandleWebhook(ctx context.Context, payload []byte, headers 
 	}
 	if orderID == "" {
 		orderID = charge.Metadata.UDF1
+	}
+	if orderID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("tap: charge %s has no order id: %w", chargeID, paygate.ErrIgnored)
 	}
 	return paygate.OrderResult{
 		OrderID:       orderID,
@@ -269,8 +265,8 @@ func (g *TapGateway) tapGetCharge(ctx context.Context, chargeID string) (*tapCha
 	return &charge, nil
 }
 
-// TapController — implemented per Tap's documented API:
-// POST /v2/refunds {charge_id, amount, currency, reason} (Bearer secret key).
+// Refund issues a refund: POST /v2/refunds {charge_id, amount, currency, reason}.
+// A zero amount refunds order.Amount.
 func (g *TapGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.secretKey == "" {
 		return fmt.Errorf("tap: secret_key required")

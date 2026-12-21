@@ -17,7 +17,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -32,14 +32,13 @@ type PaytabGateway struct {
 	region    string // "ARE", "SAU", "OMN", "JOR", "EGY", "GLOBAL"
 }
 
-// New constructs a PaytabGateway from the merchant's stored settings.
+// NewPaytab constructs a PaytabGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
 //	profile_id  — PayTabs profile ID
 //	server_key  — PayTabs server key (Authorization header + callback HMAC)
 //	region      — PayTabs region ("ARE", "SAU", "OMN", "JOR", "EGY", "GLOBAL")
-//	enabled     — "1" / "0"
 func NewPaytab(settings map[string]string) paygate.PaymentGateway {
 	g := &PaytabGateway{region: "global"}
 	if settings != nil {
@@ -70,7 +69,7 @@ func (g *PaytabGateway) hostFor() string {
 	return paytabAPIBases["GLOBAL"]
 }
 
-// otherwise.
+// paytabProfileID returns the profile id as a number when it is one.
 func (g *PaytabGateway) paytabProfileID() any {
 	if n, err := strconv.Atoi(strings.TrimSpace(g.profileID)); err == nil {
 		return n
@@ -91,7 +90,7 @@ func (g *PaytabGateway) paytabCall(ctx context.Context, path string, payload map
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", g.serverKey)
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("paytab: http: %w", err)
 	}
@@ -141,28 +140,16 @@ func (g *PaytabGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 	if description == "" {
 		description = "plan payment"
 	}
-	amount, _ := order.Amount.Float64()
 
 	payload := map[string]any{
-		"profile_id":       g.paytabProfileID(),
-		"tran_type":        "sale",
-		"tran_class":       "ecom",
-		"cart_id":          order.OrderID,
-		"cart_currency":    order.Currency,
-		"cart_amount":      amount,
-		"cart_description": description,
-		"payment_methods":  []string{"all"},
-		"customer_details": map[string]any{
-			"name":    order.CustomerName,
-			"email":   order.CustomerEmail,
-			"phone":   "",
-			"street1": "",
-			"city":    "",
-			"state":   "",
-			"country": "",
-			"zip":     "",
-			"ip":      "",
-		},
+		"profile_id":           g.paytabProfileID(),
+		"tran_type":            "sale",
+		"tran_class":           "ecom",
+		"cart_id":              order.OrderID,
+		"cart_currency":        order.Currency,
+		"cart_amount":          jsonAmount(order.Amount),
+		"cart_description":     description,
+		"payment_methods":      []string{"all"},
 		"hide_shipping":        true,
 		"paypage_lang":         "en",
 		"framed":               false,
@@ -175,6 +162,19 @@ func (g *PaytabGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 			"cart_version":   "1",
 			"plugin_version": "1.0.0",
 		},
+	}
+
+	// PayTabs validates these when present, so send only what is known.
+	customer := map[string]string{}
+	for k, v := range map[string]string{
+		"name": order.CustomerName, "email": order.CustomerEmail, "phone": order.CustomerPhone,
+	} {
+		if v != "" {
+			customer[k] = v
+		}
+	}
+	if len(customer) > 0 {
+		payload["customer_details"] = customer
 	}
 
 	var out struct {
@@ -230,7 +230,6 @@ func (g *PaytabGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 		return paygate.OrderResult{}, fmt.Errorf("paytab: callback signature mismatch")
 	}
 
-	cartID := flat["cart_id"]
 	tranRef := flat["tran_ref"]
 	if tranRef == "" {
 		return paygate.OrderResult{}, fmt.Errorf("paytab: tran_ref missing in callback")
@@ -239,7 +238,7 @@ func (g *PaytabGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 	var out struct {
 		PaymentResult *paytabResult `json:"payment_result"`
 		CartID        string        `json:"cart_id"`
-		TranRef       string        `json:"tran_ref"`
+		TranType      string        `json:"tran_type"`
 		Message       string        `json:"message"`
 	}
 	query := map[string]any{
@@ -262,15 +261,19 @@ func (g *PaytabGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 	switch out.PaymentResult.ResponseStatus {
 	case "A":
 		status = paygate.StatusSucceeded
-	case "H":
+		if strings.EqualFold(out.TranType, "refund") {
+			status = paygate.StatusRefunded
+		}
+	case "H", "P":
 		status = paygate.StatusPending
 	}
-	if cartID == "" {
-		cartID = out.CartID
+	// Only the API's cart id counts; the one in the callback is unverified.
+	if out.CartID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("paytab: cart_id missing in query response")
 	}
 
 	return paygate.OrderResult{
-		OrderID:       cartID,
+		OrderID:       out.CartID,
 		PaymentStatus: status,
 		TransactionID: tranRef,
 		RawResponse:   payload,
@@ -293,14 +296,13 @@ func (g *PaytabGateway) Refund(ctx context.Context, order paygate.Order, amount 
 	if tranRef == "" {
 		return fmt.Errorf("paytab: no tran_ref known for order %s", order.OrderID)
 	}
-	amt, _ := amount.Float64()
 	payload := map[string]any{
 		"profile_id":       g.paytabProfileID(),
 		"tran_type":        "refund",
 		"tran_class":       "ecom",
 		"cart_id":          order.OrderID,
 		"cart_currency":    order.Currency,
-		"cart_amount":      amt,
+		"cart_amount":      jsonAmount(amount),
 		"cart_description": "refund",
 		"tran_ref":         tranRef,
 	}
@@ -325,7 +327,8 @@ func (g *PaytabGateway) Refund(ctx context.Context, order paygate.Order, amount 
 	return nil
 }
 
-// http_build_query produces ("payment_result[response_status]"), so the
+// paytabFlatten turns nested JSON into PHP-style keys such as
+// "payment_result[response_status]", the form PayTabs signs.
 func (g *PaytabGateway) paytabFlatten(prefix string, v any, out map[string]string) {
 	switch t := v.(type) {
 	case map[string]any:
@@ -356,8 +359,8 @@ func (g *PaytabGateway) paytabFlatten(prefix string, v any, out map[string]strin
 	}
 }
 
-// ksort the non-empty fields, build the urlencoded query string, HMAC-SHA256
-// it with the server key and compare the hex digests.
+// paytabVerifyCallbackSignature checks the signature of a browser return:
+// HMAC-SHA256 with the server key over the sorted, url-encoded, non-empty fields.
 func (g *PaytabGateway) paytabVerifyCallbackSignature(flat map[string]string, signature string) bool {
 	keys := make([]string, 0, len(flat))
 	for k, v := range flat {

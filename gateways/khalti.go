@@ -3,16 +3,18 @@ package gateways
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -22,24 +24,18 @@ import (
 
 // KhaltiGateway implements paygate.PaymentGateway for Khalti.
 type KhaltiGateway struct {
-	publicKey string // live_public_key / test_public_key (frontend widget; not used by ePayment REST)
 	secretKey string // live_secret_key / test_secret_key — sent as "Key <secret>"
 	mode      string // "sandbox" or "live"
 }
 
-// New constructs a KhaltiGateway from the merchant's stored settings.
+// NewKhalti constructs a KhaltiGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
-//	public_key  — Khalti public key
 //	secret_key  — Khalti secret key
-//
-//
-//	enabled     — "1" / "0"
 func NewKhalti(settings map[string]string) paygate.PaymentGateway {
 	g := &KhaltiGateway{mode: "live"}
 	if settings != nil {
-		g.publicKey = settings["public_key"]
 		g.secretKey = settings["secret_key"]
 		if m := settings["mode"]; m != "" {
 			g.mode = m
@@ -82,7 +78,7 @@ func (g *KhaltiGateway) khaltiCall(ctx context.Context, method, reqURL string, b
 	req.Header.Set("Authorization", "Key "+g.secretKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("khalti: http: %w", err)
 	}
@@ -106,9 +102,17 @@ func (g *KhaltiGateway) khaltiCall(ctx context.Context, method, reqURL string, b
 	return nil
 }
 
-// khaltiPaisa converts rupees to paisa exactly like
+// khaltiPaisa converts rupees to paisa.
 func khaltiPaisa(amount decimal.Decimal) int64 {
 	return amount.Mul(decimal.NewFromInt(100)).Round(0).IntPart()
+}
+
+// khaltiSignOrder appends a signature over the order id and amount. The
+// lookup API does not say which order a payment was for; only the unsigned
+// return URL does. Without this, a customer could present a genuine small
+// payment as payment for a larger order.
+func (g *KhaltiGateway) khaltiSignOrder(orderID string, paisa int64) string {
+	return orderID + "~" + callbackToken(g.secretKey, "khalti", orderID, strconv.FormatInt(paisa, 10))[:16]
 }
 
 // CreateCheckout initiates a Khalti ePayment and returns payment_url.
@@ -116,8 +120,8 @@ func khaltiPaisa(amount decimal.Decimal) int64 {
 // with {return_url, website_url, amount (paisa), purchase_order_id,
 // pidx as orders.txn_id and redirects to payment_url.
 func (g *KhaltiGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
-	if g.publicKey == "" || g.secretKey == "" {
-		return "", fmt.Errorf("khalti: public_key and secret_key required")
+	if g.secretKey == "" {
+		return "", fmt.Errorf("khalti: secret_key required")
 	}
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("khalti: amount must be positive")
@@ -139,7 +143,7 @@ func (g *KhaltiGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 		"return_url":          order.RedirectURL,
 		"website_url":         order.RedirectURL,
 		"amount":              khaltiPaisa(order.Amount),
-		"purchase_order_id":   order.OrderID,
+		"purchase_order_id":   g.khaltiSignOrder(order.OrderID, khaltiPaisa(order.Amount)),
 		"purchase_order_name": purchaseOrderName,
 	}
 
@@ -157,100 +161,88 @@ func (g *KhaltiGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 	return out.PaymentURL, nil
 }
 
-// HandleWebhook parses the Khalti return/callback (query/form params with
-// pidx) and confirms the payment through the lookup API, exactly like
-// means the payment succeeded.
+// HandleWebhook handles the return redirect, which carries pidx and
+// purchase_order_id as query parameters. The payment is confirmed through the
+// lookup API and must match the signed order id and amount.
+//
+// Khalti has no server-to-server webhook: route the return URL here, and use
+// the same transaction id only once.
 func (g *KhaltiGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.secretKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("khalti: secret_key required")
 	}
-
-	// The ePayment return redirect carries pidx (+ purchase_order_id) as
-	// query params; a JSON callback body with {"pidx": ...} is also accepted.
-	pidx := ""
-	fallbackOrderID := ""
-	if vals, err := url.ParseQuery(string(payload)); err == nil {
-		pidx = vals.Get("pidx")
-		fallbackOrderID = vals.Get("purchase_order_id")
+	var callback struct {
+		Pidx            string `json:"pidx"`
+		PurchaseOrderID string `json:"purchase_order_id"`
 	}
-	if pidx == "" {
-		var body struct {
-			Pidx string `json:"pidx"`
+	if json.Unmarshal(payload, &callback) != nil {
+		vals, err := url.ParseQuery(string(payload))
+		if err != nil {
+			return paygate.OrderResult{}, fmt.Errorf("khalti: invalid callback payload: %w", err)
 		}
-		if err := json.Unmarshal(payload, &body); err == nil {
-			pidx = body.Pidx
-		}
+		callback.Pidx = vals.Get("pidx")
+		callback.PurchaseOrderID = vals.Get("purchase_order_id")
 	}
-	if pidx == "" {
+	if callback.Pidx == "" {
 		return paygate.OrderResult{}, fmt.Errorf("khalti: pidx missing in callback payload")
 	}
 
 	var out struct {
-		Pidx            string `json:"pidx"`
-		Status          string `json:"status"`
-		TransactionID   string `json:"transaction_id"`
-		PurchaseOrderID string `json:"purchase_order_id"`
+		Status        string `json:"status"`
+		TransactionID string `json:"transaction_id"`
+		TotalAmount   int64  `json:"total_amount"`
 	}
 	if err := g.khaltiCall(ctx, http.MethodPost, g.khaltiBase()+"/epayment/lookup/",
-		map[string]any{"pidx": pidx}, &out); err != nil {
+		map[string]any{"pidx": callback.Pidx}, &out); err != nil {
 		return paygate.OrderResult{}, err
 	}
 
-	// Khalti lookup statuses: Completed, Pending, Initiated, Refunded,
-	// unless the verification comes back with "Completed".
-	status := paygate.StatusFailed
-	switch out.Status {
-	case "Completed":
-		status = paygate.StatusSucceeded
-	case "Refunded", "Partially refunded":
-		status = paygate.StatusRefunded
-	case "Pending", "Initiated", "Unknown":
-		status = paygate.StatusPending
+	signed := callback.PurchaseOrderID
+	i := strings.LastIndex(signed, "~")
+	if i < 0 || !hmac.Equal([]byte(signed), []byte(g.khaltiSignOrder(signed[:i], out.TotalAmount))) {
+		return paygate.OrderResult{}, fmt.Errorf("khalti: payment does not belong to this order")
 	}
 
-	orderID := out.PurchaseOrderID
-	if orderID == "" {
-		orderID = fallbackOrderID
-	}
-	txnID := out.TransactionID
-	if txnID == "" {
-		txnID = pidx
+	status := paygate.StatusFailed // "User canceled", "Expired"
+	switch strings.ToLower(out.Status) {
+	case "completed":
+		status = paygate.StatusSucceeded
+	case "refunded", "partially refunded":
+		status = paygate.StatusRefunded
+	case "pending", "initiated", "unknown":
+		status = paygate.StatusPending
 	}
 	return paygate.OrderResult{
-		OrderID:       orderID,
+		OrderID:       signed[:i],
 		PaymentStatus: status,
-		TransactionID: txnID,
+		TransactionID: firstNonEmpty(out.TransactionID, callback.Pidx),
 		RawResponse:   payload,
 	}, nil
 }
 
-// Refund issues a Khalti refund via the ePayment refund API:
-// POST {base}/epayment/refund/ with {pidx, amount(paisa)}.
+// Refund issues a refund: POST /api/merchant-transaction/{transaction_id}/refund/.
+// A zero amount, or the full order amount, refunds everything. Khalti also
+// wants the customer's phone number (order.CustomerPhone) for a partial
+// refund.
 func (g *KhaltiGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.secretKey == "" {
 		return fmt.Errorf("khalti: secret_key required")
 	}
-	pidx := order.TransactionID
-	if pidx == "" {
-		return fmt.Errorf("khalti: pidx (transaction_id) required for refund")
+	if order.TransactionID == "" {
+		return fmt.Errorf("khalti: no transaction id known for order %s", order.OrderID)
 	}
-	if amount.LessThanOrEqual(decimal.Zero) {
-		return fmt.Errorf("khalti: refund amount must be positive")
+	body := map[string]any{}
+	if amount.GreaterThan(decimal.Zero) && !amount.Equal(order.Amount) {
+		if order.CustomerPhone == "" {
+			return fmt.Errorf("khalti: customer phone required for a partial refund")
+		}
+		body["amount"] = khaltiPaisa(amount)
+		body["mobile"] = order.CustomerPhone
 	}
-
-	body := map[string]any{
-		"pidx":   pidx,
-		"amount": khaltiPaisa(amount),
-	}
-	var out struct {
-		Pidx   string `json:"pidx"`
-		Amount int64  `json:"amount"`
-		Detail string `json:"detail"`
-	}
-	if err := g.khaltiCall(ctx, http.MethodPost, g.khaltiBase()+"/epayment/refund/", body, &out); err != nil {
-		return err
-	}
-	return nil
+	// The refund API is not versioned.
+	base := strings.TrimSuffix(g.khaltiBase(), "/v2")
+	return g.khaltiCall(ctx, http.MethodPost,
+		base+"/merchant-transaction/"+url.PathEscape(order.TransactionID)+"/refund/", body, nil)
 }
 
 func init() {

@@ -1,6 +1,7 @@
 package gateways
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,13 +11,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -38,7 +37,6 @@ type RazorpayGateway struct {
 //	key_id          — Razorpay key ID
 //	key_secret      — Razorpay key secret
 //	webhook_secret  — Razorpay webhook secret
-//	enabled         — "1" / "0"
 func NewRazorpay(settings map[string]string) paygate.PaymentGateway {
 	g := &RazorpayGateway{}
 	if settings != nil {
@@ -54,26 +52,25 @@ func (g *RazorpayGateway) Name() string { return "razorpay" }
 // razorpayAPIBase is overridable for tests.
 var razorpayAPIBase = "https://api.razorpay.com/v1"
 
-// razorpayCall performs one basic-auth REST call against the Razorpay API.
-func (g *RazorpayGateway) razorpayCall(ctx context.Context, method, path string, form url.Values, out any) error {
+// razorpayCall performs one basic-auth JSON call against the Razorpay API.
+func (g *RazorpayGateway) razorpayCall(ctx context.Context, method, path string, in, out any) error {
 	var body io.Reader
-	reqURL := razorpayAPIBase + path
-	if form != nil {
-		if method == http.MethodGet {
-			reqURL += "?" + form.Encode()
-		} else {
-			body = strings.NewReader(form.Encode())
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return fmt.Errorf("razorpay: encode request: %w", err)
 		}
+		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, razorpayAPIBase+path, body)
 	if err != nil {
 		return err
 	}
 	req.SetBasicAuth(g.keyID, g.keySecret)
-	if form != nil && method != http.MethodGet {
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("razorpay: http: %w", err)
 	}
@@ -90,12 +87,13 @@ func (g *RazorpayGateway) razorpayCall(ctx context.Context, method, path string,
 	return nil
 }
 
-// CreateCheckout creates a Razorpay Order and returns the hosted-checkout
-// URL for the checkout.js flow:
+// CreateCheckout creates a Payment Link and returns its hosted page:
 //
-//	POST /v1/orders {amount: paise, currency, receipt: order_id, notes}
-//	→ https://checkout.razorpay.com/v1/checkout.js flow with the returned
-//	  order id and the key id.
+//	POST /v1/payment_links {amount, currency, reference_id, customer, ...}
+//	→ short_url
+//
+// Razorpay's other checkout is a JavaScript widget, which has no URL to
+// redirect to. Reference ids must be unique and at most 40 characters.
 func (g *RazorpayGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.keyID == "" || g.keySecret == "" {
 		return "", fmt.Errorf("razorpay: key_id and key_secret required")
@@ -103,43 +101,67 @@ func (g *RazorpayGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("razorpay: amount must be positive")
 	}
-	paise := order.Amount.Mul(decimal.NewFromInt(100))
-	f, _ := paise.Float64()
-
-	form := url.Values{}
-	form.Set("amount", strconv.FormatInt(int64(f+0.5), 10))
-	form.Set("currency", order.Currency)
-	form.Set("receipt", order.OrderID)
-	form.Set("notes[order_id]", order.OrderID)
-	if order.CustomerEmail != "" {
-		form.Set("notes[email]", order.CustomerEmail)
+	if len(order.OrderID) > 40 {
+		return "", fmt.Errorf("razorpay: order id longer than 40 characters")
+	}
+	currency := strings.ToUpper(firstNonEmpty(order.Currency, "INR"))
+	payload := map[string]any{
+		"amount":       paygate.MinorUnits(order.Amount, currency),
+		"currency":     currency,
+		"reference_id": order.OrderID,
+		"description":  firstNonEmpty(order.Description, "Order "+order.OrderID),
+		"notes":        map[string]string{"order_id": order.OrderID},
+	}
+	customer := map[string]string{}
+	for k, v := range map[string]string{
+		"name": order.CustomerName, "email": order.CustomerEmail, "contact": order.CustomerPhone,
+	} {
+		if v != "" {
+			customer[k] = v
+		}
+	}
+	if len(customer) > 0 {
+		payload["customer"] = customer
+	}
+	if order.RedirectURL != "" {
+		payload["callback_url"] = order.RedirectURL
+		payload["callback_method"] = "get"
 	}
 
 	var out struct {
-		ID     string `json:"id"`
-		Amount int64  `json:"amount"`
-		Status string `json:"status"`
-		Error  *struct {
-			Description string `json:"description"`
-		} `json:"error"`
+		ShortURL string `json:"short_url"`
 	}
-	if err := g.razorpayCall(ctx, http.MethodPost, "/orders", form, &out); err != nil {
+	if err := g.razorpayCall(ctx, http.MethodPost, "/payment_links", payload, &out); err != nil {
 		return "", err
 	}
-	if out.Error != nil {
-		return "", fmt.Errorf("razorpay: %s", out.Error.Description)
+	if out.ShortURL == "" {
+		return "", fmt.Errorf("razorpay: short_url missing in response")
 	}
-	if out.ID == "" {
-		return "", fmt.Errorf("razorpay: order id missing in response")
-	}
-	return "https://checkout.razorpay.com/v1/checkout.js?order_id=" + url.QueryEscape(out.ID) +
-		"&key_id=" + url.QueryEscape(g.keyID), nil
+	return out.ShortURL, nil
 }
 
 // razorpayWebhook is the webhook payload subset we read.
 type razorpayWebhook struct {
-	Event   string          `json:"event"`
-	Payload json.RawMessage `json:"payload"`
+	Event   string `json:"event"`
+	Payload struct {
+		PaymentLink struct {
+			Entity struct {
+				ReferenceID string `json:"reference_id"`
+			} `json:"entity"`
+		} `json:"payment_link"`
+		Payment struct {
+			Entity struct {
+				ID      string  `json:"id"`
+				OrderID string  `json:"order_id"`
+				Notes   flexMap `json:"notes"`
+			} `json:"entity"`
+		} `json:"payment"`
+		Order struct {
+			Entity struct {
+				Receipt string `json:"receipt"`
+			} `json:"entity"`
+		} `json:"order"`
+	} `json:"payload"`
 }
 
 // HandleWebhook verifies the X-Razorpay-Signature header (HMAC-SHA256 over
@@ -164,48 +186,30 @@ func (g *RazorpayGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 		return paygate.OrderResult{}, fmt.Errorf("razorpay: invalid webhook payload: %w", err)
 	}
 
-	// payload.paygate.entity.{id, order_id, status, notes}
-	var paymentEntity struct {
-		Payment struct {
-			Entity struct {
-				ID      string `json:"id"`
-				OrderID string `json:"order_id"`
-				Status  string `json:"status"`
-				Notes   struct {
-					OrderID string `json:"order_id"`
-				} `json:"notes"`
-			} `json:"entity"`
-		} `json:"payment"`
-	}
-	_ = json.Unmarshal(event.Payload, &paymentEntity)
-	entity := paymentEntity.Payment.Entity
-
 	status := paygate.StatusPending
-	switch {
-	case event.Event == "paygate.captured", entity.Status == "captured":
+	switch event.Event {
+	case "payment_link.paid", "payment.captured", "order.paid":
 		status = paygate.StatusSucceeded
-	case event.Event == "paygate.failed", entity.Status == "failed":
+	case "payment.failed", "payment_link.cancelled", "payment_link.expired":
 		status = paygate.StatusFailed
-	case event.Event == "refund.processed", strings.HasPrefix(event.Event, "refund."):
+	case "refund.processed":
 		status = paygate.StatusRefunded
 	}
 
-	orderID := entity.Notes.OrderID
-	if orderID == "" {
-		orderID = entity.OrderID
+	p := event.Payload
+	orderID := firstNonEmpty(p.PaymentLink.Entity.ReferenceID,
+		p.Payment.Entity.Notes["order_id"], p.Order.Entity.Receipt)
+	if orderID == "" && p.Payment.Entity.OrderID != "" {
+		orderID = g.receiptForOrder(ctx, p.Payment.Entity.OrderID)
 	}
-	// The order_id is Razorpay's order_NNN id; map it back to our receipt
-	// (our order id) via the API when we only have the Razorpay reference.
-	if orderID != "" && strings.HasPrefix(orderID, "order_") {
-		if receipt := g.receiptForOrder(ctx, orderID); receipt != "" {
-			orderID = receipt
-		}
+	if orderID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("razorpay: %s has no order id: %w", event.Event, paygate.ErrIgnored)
 	}
 
 	return paygate.OrderResult{
 		OrderID:       orderID,
 		PaymentStatus: status,
-		TransactionID: entity.ID,
+		TransactionID: p.Payment.Entity.ID,
 		RawResponse:   payload,
 	}, nil
 }
@@ -221,54 +225,29 @@ func (g *RazorpayGateway) receiptForOrder(ctx context.Context, razorpayOrderID s
 	return out.Receipt
 }
 
-// Refund issues a Razorpay refund via the Refunds API:
+// Refund issues a refund: POST /v1/payments/{id}/refund. A zero amount
+// refunds everything. order.TransactionID must be the pay_ id from the
+// webhook result.
 func (g *RazorpayGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.keyID == "" || g.keySecret == "" {
 		return fmt.Errorf("razorpay: key_id and key_secret required")
 	}
-	paymentID := order.TransactionID
-	if paymentID == "" {
-		// Resolve the payment from the Razorpay order.
-		var out struct {
-			Items []struct {
-				ID      string `json:"id"`
-				Status  string `json:"status"`
-				OrderID string `json:"order_id"`
-			} `json:"items"`
-		}
-		if err := g.razorpayCall(ctx, http.MethodGet, "/payments", nil, &out); err != nil {
-			return err
-		}
-		for _, p := range out.Items {
-			if p.OrderID == order.OrderID || strings.HasSuffix(order.OrderID, p.ID) {
-				paymentID = p.ID
-				break
-			}
-		}
-	}
-	if paymentID == "" {
+	if order.TransactionID == "" {
 		return fmt.Errorf("razorpay: no payment id known for order %s", order.OrderID)
 	}
-
-	form := url.Values{}
+	body := map[string]any{}
 	if amount.GreaterThan(decimal.Zero) {
-		paise := amount.Mul(decimal.NewFromInt(100))
-		f, _ := paise.Float64()
-		form.Set("amount", strconv.FormatInt(int64(f+0.5), 10))
+		body["amount"] = paygate.MinorUnits(amount, firstNonEmpty(order.Currency, "INR"))
 	}
 	var out struct {
-		ID     string `json:"id"`
 		Status string `json:"status"`
-		Error  *struct {
-			Description string `json:"description"`
-		} `json:"error"`
 	}
 	if err := g.razorpayCall(ctx, http.MethodPost,
-		"/payments/"+url.PathEscape(paymentID)+"/refund", form, &out); err != nil {
+		"/payments/"+url.PathEscape(order.TransactionID)+"/refund", body, &out); err != nil {
 		return err
 	}
-	if out.Error != nil {
-		return fmt.Errorf("razorpay: refund failed: %s", out.Error.Description)
+	if out.Status == "failed" {
+		return fmt.Errorf("razorpay: refund failed")
 	}
 	return nil
 }
@@ -277,6 +256,3 @@ func init() {
 	paygate.DefaultRegistry().Register(NewRazorpay(nil))
 	paygate.RegisterFactory("razorpay", NewRazorpay)
 }
-
-// nowFunc is overridable for tests (used by the PayPal token cache).
-var nowFunc = time.Now

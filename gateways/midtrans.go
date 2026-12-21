@@ -11,13 +11,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -29,24 +27,18 @@ import (
 // MidtransGateway implements paygate.PaymentGateway for Midtrans.
 type MidtransGateway struct {
 	serverKey string // signs API requests + webhook signature verification
-	clientKey string // Snap frontend key (unused server-side)
 	mode      string // "sandbox" or "live"
 }
 
-// New constructs a MidtransGateway from the merchant's stored settings.
+// NewMidtrans constructs a MidtransGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
 //	server_key  — Midtrans server key (signs requests + webhooks)
-//	client_key  — Midtrans client key (Snap frontend)
-//
-//
-//	enabled     — "1" / "0"
 func NewMidtrans(settings map[string]string) paygate.PaymentGateway {
 	g := &MidtransGateway{mode: "sandbox"}
 	if settings != nil {
 		g.serverKey = settings["server_key"]
-		g.clientKey = settings["client_key"]
 		if m := settings["mode"]; m != "" {
 			g.mode = m
 		}
@@ -83,7 +75,7 @@ func (g *MidtransGateway) midtransCoreHost() string {
 
 // midtransCall performs one Basic-auth JSON REST call against Midtrans
 // (Authorization: Basic base64("<server_key>:")).
-func (g *MidtransGateway) midtransCall(ctx context.Context, method, reqURL string, body any, out any) error {
+func (g *MidtransGateway) midtransCall(ctx context.Context, method, reqURL string, header http.Header, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
 		buf, err := json.Marshal(body)
@@ -96,12 +88,15 @@ func (g *MidtransGateway) midtransCall(ctx context.Context, method, reqURL strin
 	if err != nil {
 		return err
 	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
 	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(g.serverKey+":")))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("midtrans: http: %w", err)
 	}
@@ -118,6 +113,9 @@ func (g *MidtransGateway) midtransCall(ctx context.Context, method, reqURL strin
 	}
 	return nil
 }
+
+// midtransAmount returns whole rupiah. Midtrans does not use a subunit.
+func midtransAmount(amount decimal.Decimal) int64 { return amount.Round(0).IntPart() }
 
 // CreateCheckout creates a Midtrans Snap transaction and returns the Snap
 // POST {snap}/snap/v1/transactions
@@ -138,24 +136,15 @@ func (g *MidtransGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	if currency == "" {
 		currency = "IDR"
 	}
-	gross := order.Amount.Mul(decimal.NewFromInt(100))
-	grossF, _ := gross.Float64()
+	gross := midtransAmount(order.Amount)
 	description := order.Description
 	if description == "" {
 		description = "Payment"
 	}
-	// (paygate.midtrans.status?order_id=..&return_type=..); this adapter has
-	// a single redirect URL and uses it for all three.
-	callbacks := map[string]any{
-		"finish":   order.RedirectURL,
-		"unfinish": order.RedirectURL,
-		"error":    order.RedirectURL,
-	}
-
 	body := map[string]any{
 		"transaction_details": map[string]any{
 			"order_id":     order.OrderID,
-			"gross_amount": grossF,
+			"gross_amount": gross,
 			"currency":     currency,
 		},
 		"customer_details": map[string]any{
@@ -164,11 +153,23 @@ func (g *MidtransGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		},
 		"item_details": []any{map[string]any{
 			"id":       order.OrderID,
-			"price":    grossF,
+			"price":    gross,
 			"quantity": 1,
-			"name":     description,
+			"name":     clip(description, 50),
 		}},
-		"callbacks": callbacks,
+	}
+	if order.RedirectURL != "" {
+		body["callbacks"] = map[string]string{
+			"finish": order.RedirectURL, "error": order.RedirectURL,
+		}
+	}
+	if order.CustomerPhone != "" {
+		body["customer_details"].(map[string]any)["phone"] = order.CustomerPhone
+	}
+	var header http.Header
+	if order.WebhookURL != "" {
+		// Replaces the notification URL set in the dashboard.
+		header = http.Header{"X-Override-Notification": {order.WebhookURL}}
 	}
 
 	var out struct {
@@ -176,7 +177,7 @@ func (g *MidtransGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		RedirectURL   string   `json:"redirect_url"`
 		ErrorMessages []string `json:"error_messages"`
 	}
-	if err := g.midtransCall(ctx, http.MethodPost, g.midtransSnapHost()+"/snap/v1/transactions", body, &out); err != nil {
+	if err := g.midtransCall(ctx, http.MethodPost, g.midtransSnapHost()+"/snap/v1/transactions", header, body, &out); err != nil {
 		return "", err
 	}
 	if len(out.ErrorMessages) > 0 {
@@ -186,34 +187,29 @@ func (g *MidtransGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		return out.RedirectURL, nil
 	}
 	if out.Token != "" {
-		return g.midtransSnapHost() + "/snap/v2/v1/pay?token=" + url.QueryEscape(out.Token), nil
+		return g.midtransSnapHost() + "/snap/v4/redirection/" + url.PathEscape(out.Token), nil
 	}
 	return "", fmt.Errorf("midtrans: token/redirect_url missing in Snap response")
 }
 
 // midtransNotification is the JSON (or form) subset the notification carries.
 type midtransNotification struct {
-	OrderID           string `json:"order_id"`
-	StatusCode        string `json:"status_code"`
-	GrossAmount       any    `json:"gross_amount"`
-	TransactionStatus string `json:"transaction_status"`
-	TransactionID     string `json:"transaction_id"`
-	SignatureKey      string `json:"signature_key"`
-	FraudStatus       string `json:"fraud_status"`
+	OrderID           string     `json:"order_id"`
+	StatusCode        string     `json:"status_code"`
+	GrossAmount       flexString `json:"gross_amount"`
+	TransactionStatus string     `json:"transaction_status"`
+	TransactionID     string     `json:"transaction_id"`
+	SignatureKey      string     `json:"signature_key"`
+	FraudStatus       string     `json:"fraud_status"`
 }
 
-// string-concatenate it (JSON string kept verbatim, number formatted).
-func midtransGrossAmountString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case float64:
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case json.Number:
-		return x.String()
-	default:
-		return ""
+// status maps the notification to our status. A card payment under fraud
+// review is reported as captured but is not final until someone accepts it.
+func (n midtransNotification) status() string {
+	if n.TransactionStatus == "capture" && n.FraudStatus == "challenge" {
+		return paygate.StatusPending
 	}
+	return midtransMapStatus(n.TransactionStatus)
 }
 
 // HandleWebhook verifies the Midtrans notification signature and normalizes
@@ -233,12 +229,12 @@ func (g *MidtransGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 			return paygate.OrderResult{}, fmt.Errorf("midtrans: signature_key missing in notification")
 		}
 		if !g.midtransVerifySignature(notif.OrderID, notif.StatusCode,
-			midtransGrossAmountString(notif.GrossAmount), notif.SignatureKey) {
+			string(notif.GrossAmount), notif.SignatureKey) {
 			return paygate.OrderResult{}, fmt.Errorf("midtrans: signature mismatch")
 		}
 		return paygate.OrderResult{
 			OrderID:       notif.OrderID,
-			PaymentStatus: midtransMapStatus(notif.TransactionStatus),
+			PaymentStatus: notif.status(),
 			TransactionID: notif.TransactionID,
 			RawResponse:   payload,
 		}, nil
@@ -253,24 +249,10 @@ func (g *MidtransGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 	if orderID == "" {
 		return paygate.OrderResult{}, fmt.Errorf("midtrans: order_id missing in notification payload")
 	}
-	if sig := vals.Get("signature_key"); sig != "" {
-		if !g.midtransVerifySignature(orderID, vals.Get("status_code"), vals.Get("gross_amount"), sig) {
-			return paygate.OrderResult{}, fmt.Errorf("midtrans: signature mismatch")
-		}
-	}
-	if txnStatus := vals.Get("transaction_status"); txnStatus != "" {
-		return paygate.OrderResult{
-			OrderID:       orderID,
-			PaymentStatus: midtransMapStatus(txnStatus),
-			TransactionID: vals.Get("transaction_id"),
-			RawResponse:   payload,
-		}, nil
-	}
-
-	// controller does (GET /v2/{order_id}/status).
+	// Nothing here is signed, so ask the Core API: GET /v2/{order_id}/status.
 	var status midtransNotification
 	if err := g.midtransCall(ctx, http.MethodGet,
-		g.midtransCoreHost()+"/v2/"+url.PathEscape(orderID)+"/status", nil, &status); err != nil {
+		g.midtransCoreHost()+"/v2/"+url.PathEscape(orderID)+"/status", nil, nil, &status); err != nil {
 		return paygate.OrderResult{}, err
 	}
 	if status.OrderID == "" {
@@ -278,7 +260,7 @@ func (g *MidtransGateway) HandleWebhook(ctx context.Context, payload []byte, hea
 	}
 	return paygate.OrderResult{
 		OrderID:       status.OrderID,
-		PaymentStatus: midtransMapStatus(status.TransactionStatus),
+		PaymentStatus: status.status(),
 		TransactionID: status.TransactionID,
 		RawResponse:   payload,
 	}, nil
@@ -302,20 +284,15 @@ func midtransMapStatus(txnStatus string) string {
 		return paygate.StatusSucceeded
 	case "refund", "partial_refund", "chargeback", "partial_chargeback":
 		return paygate.StatusRefunded
-	case "deny", "cancel", "expire":
+	case "deny", "cancel", "expire", "failure":
 		return paygate.StatusFailed
 	default: // pending, ...
 		return paygate.StatusPending
 	}
 }
 
-// method for Midtrans; implemented from the public REST API:
-//
-//	full refund    → POST /v2/{order_id}/refund            {refund_key}
-//	partial refund → POST /v2/{order_id}/refund/online/direct
-//	                                                 {refund_key, refund_amount}
-//
-// Both use Basic auth with the server key.
+// Refund issues a refund: POST /v2/{order_id}/refund {refund_key, amount}. A
+// zero amount refunds everything.
 func (g *MidtransGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.serverKey == "" {
 		return fmt.Errorf("midtrans: server_key required")
@@ -323,29 +300,21 @@ func (g *MidtransGateway) Refund(ctx context.Context, order paygate.Order, amoun
 	if order.OrderID == "" {
 		return fmt.Errorf("midtrans: order_id required for refund")
 	}
-
-	refundKey := order.OrderID + "-refund-" + strconv.FormatInt(time.Now().Unix(), 10)
-	reqURL := g.midtransCoreHost() + "/v2/" + url.PathEscape(order.OrderID) + "/refund"
-	body := map[string]any{"refund_key": refundKey}
+	body := map[string]any{"refund_key": "refund-" + randomHex(12), "reason": "refund"}
 	if amount.GreaterThan(decimal.Zero) {
-		// Partial refund: /refund/online/direct with refund_amount
-		// same subunit).
-		refundAmount := amount.Mul(decimal.NewFromInt(100))
-		f, _ := refundAmount.Float64()
-		reqURL += "/online/direct"
-		body["refund_amount"] = f
+		body["amount"] = midtransAmount(amount)
 	}
-
 	var out struct {
-		ResponseCode    string `json:"response_code"`
-		ResponseMessage string `json:"response_message"`
-		RefundKey       string `json:"refund_key"`
+		StatusCode    string `json:"status_code"`
+		StatusMessage string `json:"status_message"`
 	}
-	if err := g.midtransCall(ctx, http.MethodPost, reqURL, body, &out); err != nil {
+	if err := g.midtransCall(ctx, http.MethodPost,
+		g.midtransCoreHost()+"/v2/"+url.PathEscape(order.OrderID)+"/refund", nil, body, &out); err != nil {
 		return err
 	}
-	if out.ResponseCode != "" && !strings.HasPrefix(out.ResponseCode, "2") {
-		return fmt.Errorf("midtrans: refund failed: %s", out.ResponseMessage)
+	// Errors arrive with HTTP 200 and the real status in the body.
+	if out.StatusCode != "" && !strings.HasPrefix(out.StatusCode, "2") {
+		return fmt.Errorf("midtrans: refund failed: %s", out.StatusMessage)
 	}
 	return nil
 }

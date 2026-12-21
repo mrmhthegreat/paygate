@@ -12,7 +12,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -34,7 +34,6 @@ type BenefitGateway struct {
 //	profile_id — Checkout.com processing channel id
 //	server_key — Checkout.com secret/server key (sent as Bearer)
 //	mode       — "sandbox" or "live"
-//	enabled    — "1" / "0"
 func NewBenefit(settings map[string]string) paygate.PaymentGateway {
 	g := &BenefitGateway{mode: "sandbox"}
 	if settings != nil {
@@ -103,22 +102,6 @@ type benefitLinkResponse struct {
 	} `json:"_links"`
 }
 
-// benefitWebhook is the Checkout.com webhook event subset we read:
-// {type, data{id, reference, status}}.
-type benefitWebhook struct {
-	Type string `json:"type"`
-	Data struct {
-		ID        string `json:"id"`
-		Reference string `json:"reference"`
-		Status    string `json:"status"`
-	} `json:"data"`
-}
-
-// benefitAmount converts to Checkout.com's smallest-unit integer.
-func benefitAmount(amount decimal.Decimal) int64 {
-	return amount.Mul(decimal.NewFromInt(100)).IntPart()
-}
-
 // benefitCall performs one Bearer-auth REST call against the Checkout.com
 func (g *BenefitGateway) benefitCall(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
@@ -137,7 +120,7 @@ func (g *BenefitGateway) benefitCall(ctx context.Context, method, path string, b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("benefit: http: %w", err)
 	}
@@ -167,10 +150,7 @@ func (g *BenefitGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("benefit: amount must be positive")
 	}
-	returnURL := order.WebhookURL
-	if returnURL == "" {
-		returnURL = order.RedirectURL
-	}
+	returnURL := firstNonEmpty(order.RedirectURL, order.WebhookURL)
 
 	customer := benefitLinkCustomer{Name: order.CustomerName, Email: order.CustomerEmail}
 	if customer.Name == "" {
@@ -180,7 +160,7 @@ func (g *BenefitGateway) CreateCheckout(ctx context.Context, order paygate.Order
 		customer.Email = "customer@example.com"
 	}
 	reqBody := benefitLinkRequest{
-		Amount:              benefitAmount(order.Amount),
+		Amount:              paygate.MinorUnits(order.Amount, order.Currency),
 		Currency:            order.Currency,
 		Reference:           order.OrderID,
 		Description:         order.Description,
@@ -204,77 +184,57 @@ func (g *BenefitGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	return link, nil
 }
 
-// benefitStatusFromLinkStatus maps a Checkout.com payment-link status to our
-// "Payment Received" counts as succeeded; everything else has failed by the
-// time the callback runs.
-func benefitStatusFromLinkStatus(linkStatus string) string {
-	switch linkStatus {
-	case "Payment Received":
+// benefitStatus maps a Checkout.com payment status, or a payment link status,
+// to ours. "Authorized" stays pending until the capture.
+func benefitStatus(status string) string {
+	switch status {
+	case "Captured", "Partially Captured", "Paid", "Payment Received":
 		return paygate.StatusSucceeded
-	case "Expired", "Cancelled":
-		return paygate.StatusFailed
-	case "Active":
-		return paygate.StatusPending
-	}
-	return ""
-}
-
-// benefitStatusFromEvent maps a Checkout.com webhook event type (and the
-// data.status field) to our payment status, used as the fallback when the
-// link cannot be re-fetched.
-func benefitStatusFromEvent(eventType, dataStatus string) string {
-	switch {
-	case strings.Contains(eventType, "refunded"):
+	case "Refunded", "Partially Refunded":
 		return paygate.StatusRefunded
-	case strings.Contains(eventType, "captured"), strings.Contains(eventType, "approved"):
-		return paygate.StatusSucceeded
-	case strings.Contains(eventType, "declined"), strings.Contains(eventType, "expired"):
-		return paygate.StatusFailed
-	}
-	switch dataStatus {
-	case "Captured", "Authorized":
-		return paygate.StatusSucceeded
-	case "Declined", "Expired":
+	case "Declined", "Expired", "Canceled", "Cancelled", "Voided":
 		return paygate.StatusFailed
 	}
 	return paygate.StatusPending
 }
 
-// HandleWebhook parses the Checkout.com webhook, then — exactly like
-// re-fetches the payment link (GET /payment-links/{id}) to confirm the
-// fields are present.
+// HandleWebhook takes only the id from the Checkout.com event and reads the
+// payment (or payment link, for pl_ ids) back from the API, which supplies
+// the status and our order id.
 func (g *BenefitGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.serverKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("benefit: server_key not configured")
 	}
-	var hook benefitWebhook
+	var hook struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
 	if err := json.Unmarshal(payload, &hook); err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("benefit: invalid webhook payload: %w", err)
 	}
-	if hook.Data.Reference == "" {
-		// The reference is our order id — without it the order row can't be
-		// resolved.
-		return paygate.OrderResult{}, fmt.Errorf("benefit: webhook payload missing reference")
+	id := hook.Data.ID
+	if id == "" {
+		return paygate.OrderResult{}, fmt.Errorf("benefit: webhook payload missing id")
 	}
-
-	status := benefitStatusFromEvent(hook.Type, hook.Data.Status)
-
-	// (pay_...) rather than the link id (pl_...); if the link lookup fails we
-	// keep the event-derived status.
-	if hook.Data.ID != "" {
-		var link benefitLinkResponse
-		if err := g.benefitCall(ctx, http.MethodGet,
-			"/payment-links/"+url.PathEscape(hook.Data.ID), nil, &link); err == nil {
-			if s := benefitStatusFromLinkStatus(link.Status); s != "" {
-				status = s
-			}
-		}
+	path := "/payments/"
+	if strings.HasPrefix(id, "pl_") {
+		path = "/payment-links/"
 	}
-
+	var payment struct {
+		Status    string `json:"status"`
+		Reference string `json:"reference"`
+	}
+	if err := g.benefitCall(ctx, http.MethodGet, path+url.PathEscape(id), nil, &payment); err != nil {
+		return paygate.OrderResult{}, err
+	}
+	if payment.Reference == "" {
+		return paygate.OrderResult{}, fmt.Errorf("benefit: payment %s has no reference: %w", id, paygate.ErrIgnored)
+	}
 	return paygate.OrderResult{
-		OrderID:       hook.Data.Reference,
-		PaymentStatus: status,
-		TransactionID: hook.Data.ID,
+		OrderID:       payment.Reference,
+		PaymentStatus: benefitStatus(payment.Status),
+		TransactionID: id,
 		RawResponse:   payload,
 	}, nil
 }
@@ -297,7 +257,7 @@ func (g *BenefitGateway) Refund(ctx context.Context, order paygate.Order, amount
 		Amount    int64  `json:"amount"`
 		Reference string `json:"reference,omitempty"`
 	}{
-		Amount:    benefitAmount(amount),
+		Amount:    paygate.MinorUnits(amount, order.Currency),
 		Reference: order.OrderID,
 	}
 	var out struct {

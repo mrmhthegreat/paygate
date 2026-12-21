@@ -17,7 +17,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -27,10 +27,9 @@ import (
 
 // CashfreeGateway implements paygate.PaymentGateway for Cashfree.
 type CashfreeGateway struct {
-	appID      string
-	secretKey  string
-	mode       string // "sandbox" or "live"
-	webhookSig string // unused: Cashfree signs callbacks with the secret key
+	appID     string
+	secretKey string
+	mode      string // "sandbox" or "live"
 }
 
 // NewCashfree constructs a CashfreeGateway from the merchant's stored settings.
@@ -40,9 +39,7 @@ type CashfreeGateway struct {
 //	app_id     — Cashfree App ID (x-client-id)
 //	secret_key — Cashfree secret key (x-client-secret; also signs webhooks)
 //
-// mode — "sandbox" or "live"
-//
-//	enabled    — "1" / "0"
+//	mode          — "sandbox" or "live"
 func NewCashfree(settings map[string]string) paygate.PaymentGateway {
 	g := &CashfreeGateway{mode: "sandbox"}
 	if settings != nil {
@@ -95,7 +92,7 @@ func (g *CashfreeGateway) cashfreeCall(ctx context.Context, method, path string,
 	req.Header.Set("x-client-id", g.appID)
 	req.Header.Set("x-client-secret", g.secretKey)
 	req.Header.Set("x-api-version", "2023-08-01")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("cashfree: http: %w", err)
 	}
@@ -149,13 +146,12 @@ func (g *CashfreeGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	if returnURL == "" {
 		returnURL = order.WebhookURL
 	}
-	amountF, _ := order.Amount.Float64()
 
 	reqBody := struct {
-		LinkID          string  `json:"link_id"`
-		LinkAmount      float64 `json:"link_amount"`
-		LinkCurrency    string  `json:"link_currency"`
-		LinkPurpose     string  `json:"link_purpose"`
+		LinkID          string      `json:"link_id"`
+		LinkAmount      json.Number `json:"link_amount"`
+		LinkCurrency    string      `json:"link_currency"`
+		LinkPurpose     string      `json:"link_purpose"`
 		CustomerDetails struct {
 			Name  string `json:"customer_name"`
 			Email string `json:"customer_email"`
@@ -173,16 +169,16 @@ func (g *CashfreeGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 		} `json:"link_meta"`
 	}{}
 	reqBody.LinkID = order.OrderID
-	reqBody.LinkAmount = amountF
+	reqBody.LinkAmount = jsonAmount(order.Amount.Round(2))
 	reqBody.LinkCurrency = currency
 	reqBody.LinkPurpose = purpose
 	reqBody.CustomerDetails.Name = name
 	reqBody.CustomerDetails.Email = email
-	reqBody.CustomerDetails.Phone = "9999999999"
+	reqBody.CustomerDetails.Phone = firstNonEmpty(order.CustomerPhone, "9999999999")
 	reqBody.LinkNotify.SendSMS = false
-	reqBody.LinkNotify.SendEmail = true
+	reqBody.LinkNotify.SendEmail = false // the customer is redirected instead
 	reqBody.LinkAutoReminders = false
-	reqBody.LinkExpiryTime = time.Now().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
+	reqBody.LinkExpiryTime = nowFunc().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
 	reqBody.LinkMeta.ReturnURL = returnURL
 	reqBody.LinkMeta.NotifyURL = order.WebhookURL
 
@@ -200,9 +196,8 @@ func (g *CashfreeGateway) CreateCheckout(ctx context.Context, order paygate.Orde
 	return out.LinkURL, nil
 }
 
-// the callback fields (ksort), concatenate "key"+"value" for every field,
-// HMAC-SHA256 with the secret key, base64-encode and compare with the
-// signature in constant time.
+// cashfreeVerifySignature checks an old form callback: concatenate key+value of
+// every field sorted by key, HMAC-SHA256 with the secret key, base64.
 func (g *CashfreeGateway) cashfreeVerifySignature(form url.Values, signature string) bool {
 	keys := make([]string, 0, len(form))
 	for k := range form {
@@ -220,74 +215,110 @@ func (g *CashfreeGateway) cashfreeVerifySignature(form url.Values, signature str
 	return hmac.Equal([]byte(computed), []byte(signature))
 }
 
-// HandleWebhook verifies the Cashfree payment-link callback signature and
-// parses the form fields (link_id, link_amount, link_status, cf_payment_id).
-// "signature" form field or the X-Cf-Signature header and is excluded from
-// the hashed data.
+// HandleWebhook verifies and normalizes a payment link event.
+//
+//	x-webhook-signature = base64(HMAC-SHA256(x-webhook-timestamp + raw body, secret_key))
+//
+// Form-encoded callbacks from the older API, which sign their sorted fields,
+// are still accepted.
 func (g *CashfreeGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.secretKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("cashfree: secret_key not configured")
 	}
+	if sig := headers.Get("X-Webhook-Signature"); sig != "" {
+		expected := base64.StdEncoding.EncodeToString(
+			hmacSHA256(g.secretKey, headers.Get("X-Webhook-Timestamp")+string(payload)))
+		if !hmac.Equal([]byte(expected), []byte(sig)) {
+			return paygate.OrderResult{}, fmt.Errorf("cashfree: signature mismatch")
+		}
+		var event struct {
+			Type string `json:"type"`
+			Data struct {
+				LinkID     string `json:"link_id"`
+				LinkStatus string `json:"link_status"`
+				Order      struct {
+					OrderID string `json:"order_id"`
+				} `json:"order"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(payload, &event); err != nil {
+			return paygate.OrderResult{}, fmt.Errorf("cashfree: invalid webhook payload: %w", err)
+		}
+		if event.Data.LinkID == "" {
+			return paygate.OrderResult{}, fmt.Errorf("cashfree: %s has no link_id: %w", event.Type, paygate.ErrIgnored)
+		}
+		return paygate.OrderResult{
+			OrderID:       event.Data.LinkID,
+			PaymentStatus: cashfreeStatus(event.Data.LinkStatus),
+			// Refunds are addressed to the order Cashfree made for the link.
+			TransactionID: event.Data.Order.OrderID,
+			RawResponse:   payload,
+		}, nil
+	}
+
 	form, err := url.ParseQuery(string(payload))
 	if err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("cashfree: invalid callback payload: %w", err)
 	}
-	signature := form.Get("signature")
-	if signature != "" {
-		form.Del("signature")
-	} else {
-		signature = headers.Get("X-Cf-Signature")
-	}
+	signature := firstNonEmpty(form.Get("signature"), headers.Get("X-Cf-Signature"))
+	form.Del("signature")
 	if signature == "" {
 		return paygate.OrderResult{}, fmt.Errorf("cashfree: missing signature")
 	}
 	if !g.cashfreeVerifySignature(form, signature) {
 		return paygate.OrderResult{}, fmt.Errorf("cashfree: signature mismatch")
 	}
-
-	linkID := form.Get("link_id")
-	if linkID == "" {
+	if form.Get("link_id") == "" {
 		return paygate.OrderResult{}, fmt.Errorf("cashfree: missing link_id in callback")
 	}
-
-	// link_status: PAID → succeeded, EXPIRED/CANCELLED → failed, ACTIVE →
-	status := paygate.StatusPending
-	switch strings.ToUpper(form.Get("link_status")) {
-	case "PAID":
-		status = paygate.StatusSucceeded
-	case "EXPIRED", "CANCELLED":
-		status = paygate.StatusFailed
-	}
-
 	return paygate.OrderResult{
-		OrderID:       linkID,
-		PaymentStatus: status,
+		OrderID:       form.Get("link_id"),
+		PaymentStatus: cashfreeStatus(form.Get("link_status")),
 		TransactionID: form.Get("cf_payment_id"),
 		RawResponse:   payload,
 	}, nil
 }
 
-// the gateway's public REST API:
-// POST /pg/orders/{order_id}/refunds with {refund_amount}.
+func cashfreeStatus(linkStatus string) string {
+	switch strings.ToUpper(linkStatus) {
+	case "PAID":
+		return paygate.StatusSucceeded
+	case "EXPIRED", "CANCELLED":
+		return paygate.StatusFailed
+	}
+	return paygate.StatusPending // ACTIVE, PARTIALLY_PAID
+}
+
+// Refund issues a refund: POST /pg/orders/{order_id}/refunds. A zero amount
+// refunds order.Amount. order.TransactionID must be the Cashfree order id
+// from the webhook result.
 func (g *CashfreeGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.appID == "" || g.secretKey == "" {
 		return fmt.Errorf("cashfree: app_id and secret_key required")
 	}
-	refundAmount := amount
-	if refundAmount.LessThanOrEqual(decimal.Zero) {
-		refundAmount = order.Amount // full refund
+	if order.TransactionID == "" {
+		return fmt.Errorf("cashfree: no Cashfree order id known for order %s", order.OrderID)
 	}
-	amountF, _ := refundAmount.Float64()
-	reqBody := struct {
-		RefundAmount float64 `json:"refund_amount"`
-	}{RefundAmount: amountF}
+	if amount.LessThanOrEqual(decimal.Zero) {
+		amount = order.Amount // full refund
+	}
+	if amount.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("cashfree: refund amount must be positive")
+	}
 	var out struct {
-		RefundID     string  `json:"refund_id"`
-		RefundAmount float64 `json:"refund_amount"`
-		RefundStatus string  `json:"refund_status"`
+		RefundStatus string `json:"refund_status"`
 	}
-	return g.cashfreeCall(ctx, http.MethodPost,
-		"/pg/orders/"+url.PathEscape(order.OrderID)+"/refunds", reqBody, &out)
+	if err := g.cashfreeCall(ctx, http.MethodPost,
+		"/pg/orders/"+url.PathEscape(order.TransactionID)+"/refunds", map[string]any{
+			"refund_amount": jsonAmount(amount.Round(2)),
+			"refund_id":     "refund_" + randomHex(12),
+		}, &out); err != nil {
+		return err
+	}
+	if out.RefundStatus == "CANCELLED" {
+		return fmt.Errorf("cashfree: refund cancelled")
+	}
+	return nil
 }
 
 func init() {

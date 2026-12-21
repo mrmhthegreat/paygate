@@ -15,7 +15,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -27,7 +27,6 @@ import (
 
 // PaystackGateway implements paygate.PaymentGateway for Paystack.
 type PaystackGateway struct {
-	publicKey   string // pk_live_... / pk_test_...
 	secretKey   string // sk_live_... / sk_test_...
 	webhookHash string // signs the x-paystack-signature header
 }
@@ -36,14 +35,11 @@ type PaystackGateway struct {
 //
 // Settings keys:
 //
-//	public_key    — Paystack public key
 //	secret_key    — Paystack secret key
 //	webhook_hash  — Paystack webhook secret hash (your custom secret)
-//	enabled       — "1" / "0"
 func NewPaystack(settings map[string]string) paygate.PaymentGateway {
 	g := &PaystackGateway{}
 	if settings != nil {
-		g.publicKey = settings["public_key"]
 		g.secretKey = settings["secret_key"]
 		g.webhookHash = settings["webhook_hash"]
 	}
@@ -55,10 +51,10 @@ func (g *PaystackGateway) Name() string { return "paystack" }
 // paystackAPIBase is overridable for tests.
 var paystackAPIBase = "https://api.paystack.co"
 
-// paystackKobo converts an amount into Paystack's smallest unit (kobo for
+// paystackKobo converts an amount into Paystack's subunit. Paystack uses 1/100
+// for every currency, including XOF.
 func paystackKobo(amount decimal.Decimal) int64 {
-	f, _ := amount.Mul(decimal.NewFromInt(100)).Float64()
-	return int64(f + 0.5)
+	return amount.Shift(2).Round(0).IntPart()
 }
 
 // paystackCall performs one bearer-auth JSON REST call against the Paystack API.
@@ -79,7 +75,7 @@ func (g *PaystackGateway) paystackCall(ctx context.Context, method, path string,
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("paystack: http: %w", err)
 	}
@@ -172,6 +168,8 @@ type paystackWebhook struct {
 		Reference string      `json:"reference"`
 		ID        json.Number `json:"id"`
 		Status    string      `json:"status"`
+		// TransactionReference is set on refund events instead of Reference.
+		TransactionReference string `json:"transaction_reference"`
 	} `json:"data"`
 }
 
@@ -202,14 +200,20 @@ func (g *PaystackGateway) paystackHandleEvent(payload []byte, headers http.Heade
 	if g.webhookHash == "" && g.secretKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("paystack: webhook_hash not configured")
 	}
-	key := g.webhookHash
-	if key == "" {
-		key = g.secretKey
+	// Paystack signs with the secret key. webhook_hash is accepted as well for
+	// setups where a proxy signs again with its own key.
+	matched := false
+	for _, key := range []string{g.webhookHash, g.secretKey} {
+		if key == "" {
+			continue
+		}
+		mac := hmac.New(sha512.New, []byte(key))
+		mac.Write(payload)
+		if hmac.Equal([]byte(hex.EncodeToString(mac.Sum(nil))), []byte(sig)) {
+			matched = true
+		}
 	}
-	mac := hmac.New(sha512.New, []byte(key))
-	mac.Write(payload)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(expected), []byte(sig)) {
+	if !matched {
 		return paygate.OrderResult{}, fmt.Errorf("paystack: webhook signature mismatch")
 	}
 
@@ -227,7 +231,7 @@ func (g *PaystackGateway) paystackHandleEvent(payload []byte, headers http.Heade
 		status = paygate.StatusRefunded
 	}
 	return paygate.OrderResult{
-		OrderID:       event.Data.Reference,
+		OrderID:       firstNonEmpty(event.Data.Reference, event.Data.TransactionReference),
 		PaymentStatus: status,
 		TransactionID: event.Data.ID.String(),
 		RawResponse:   payload,
@@ -274,9 +278,14 @@ func (g *PaystackGateway) paystackHandleCallback(ctx context.Context, payload []
 	if orderID == "" {
 		orderID = reference
 	}
-	status := paygate.StatusFailed
-	if out.Status && out.Data.Status == "success" {
+	status := paygate.StatusPending
+	switch out.Data.Status {
+	case "success":
 		status = paygate.StatusSucceeded
+	case "failed", "abandoned":
+		status = paygate.StatusFailed
+	case "reversed":
+		status = paygate.StatusRefunded
 	}
 	return paygate.OrderResult{
 		OrderID:       orderID,
@@ -286,8 +295,8 @@ func (g *PaystackGateway) paystackHandleCallback(ctx context.Context, payload []
 	}, nil
 }
 
-// in PaystackController — implemented per Paystack's documented API:
-// POST /refund {transaction, amount (kobo; omit for a full refund)}.
+// Refund issues a refund: POST /refund {transaction, amount}. A zero amount
+// refunds everything.
 func (g *PaystackGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.secretKey == "" {
 		return fmt.Errorf("paystack: secret_key required")

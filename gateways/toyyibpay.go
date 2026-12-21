@@ -7,13 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -25,7 +24,7 @@ type ToyyibpayGateway struct {
 	userSecret       string
 	categoryCode     string
 	mode             string // "sandbox" or "live"
-	paymentChannel   string // "1" FPX only, "2" card+FPX, "3" card only
+	paymentChannel   string // "0" FPX, "1" card, "2" both
 	chargeToCustomer string // "0" / "1" — who bears the Toyyibpay fee
 }
 
@@ -36,9 +35,8 @@ type ToyyibpayGateway struct {
 //	user_secret        — Toyyibpay user secret key
 //	category_code      — Toyyibpay category code
 //	mode               — "sandbox" or "live"
-//	payment_channel    — billPaymentChannel ("1"/"2"/"3", default "2")
+//	payment_channel    — billPaymentChannel ("0" FPX, "1" card, "2" both; default "2")
 //	charge_to_customer — billChargeToCustomer ("0"/"1", default "1")
-//	enabled            — "1" / "0"
 func NewToyyibpay(settings map[string]string) paygate.PaymentGateway {
 	g := &ToyyibpayGateway{mode: "sandbox", paymentChannel: "2", chargeToCustomer: "1"}
 	if settings != nil {
@@ -59,13 +57,19 @@ func NewToyyibpay(settings map[string]string) paygate.PaymentGateway {
 
 func (g *ToyyibpayGateway) Name() string { return "toyyibpay" }
 
+// Overridable for tests.
+var (
+	toyyibpayLiveBase    = "https://toyyibpay.com"
+	toyyibpaySandboxBase = "https://dev.toyyibpay.com"
+)
+
 // toyyibpayBase mirrors ToyyibpayService's baseUrl selection: mode "live" →
 // toyyibpay.com, anything else → dev.toyyibpay.com.
 func (g *ToyyibpayGateway) toyyibpayBase() string {
 	if g.mode == "live" {
-		return "https://toyyibpay.com"
+		return toyyibpayLiveBase
 	}
-	return "https://dev.toyyibpay.com"
+	return toyyibpaySandboxBase
 }
 
 // toyyibpayCall performs one form-encoded POST to the Toyyibpay API
@@ -76,7 +80,7 @@ func (g *ToyyibpayGateway) toyyibpayCall(ctx context.Context, path string, form 
 		return fmt.Errorf("toyyibpay: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("toyyibpay: http: %w", err)
 	}
@@ -105,8 +109,8 @@ func (g *ToyyibpayGateway) toyyibpayCall(ctx context.Context, path string, form 
 	return nil
 }
 
-// billDescription normalization: strip everything but [a-zA-Z0-9 _], trim,
-// cap at max characters, fall back when empty.
+// toyyibpaySanitize keeps only the characters bill names allow (letters,
+// digits, space, underscore), up to max.
 func toyyibpaySanitize(s string, max int, fallback string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -126,10 +130,9 @@ func toyyibpaySanitize(s string, max int, fallback string) string {
 	return out
 }
 
-// toyyibpaySen converts an amount into Toyyibpay's billAmount (sen, i.e.
+// toyyibpaySen converts an amount into Toyyibpay's billAmount (sen, 1/100 MYR).
 func toyyibpaySen(amount decimal.Decimal) string {
-	f, _ := amount.Mul(decimal.NewFromInt(100)).Float64()
-	return strconv.FormatInt(int64(f+0.5), 10)
+	return amount.Shift(2).Round(0).String()
 }
 
 // CreateCheckout creates a Toyyibpay bill and returns the payment URL.
@@ -138,8 +141,14 @@ func (g *ToyyibpayGateway) CreateCheckout(ctx context.Context, order paygate.Ord
 	if g.userSecret == "" || g.categoryCode == "" {
 		return "", fmt.Errorf("toyyibpay: user_secret and category_code required")
 	}
+	if order.Currency != "" && !strings.EqualFold(order.Currency, "MYR") {
+		return "", fmt.Errorf("toyyibpay: only MYR is supported, not %s", order.Currency)
+	}
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("toyyibpay: amount must be positive")
+	}
+	if order.CustomerPhone == "" || order.CustomerEmail == "" {
+		return "", fmt.Errorf("toyyibpay: customer email and phone required")
 	}
 	returnURL := order.RedirectURL
 	if returnURL == "" {
@@ -155,12 +164,11 @@ func (g *ToyyibpayGateway) CreateCheckout(ctx context.Context, order paygate.Ord
 	form.Set("categoryCode", g.categoryCode)
 	form.Set("billName", toyyibpaySanitize(order.Description, 30, "Payment"))
 	form.Set("billDescription", toyyibpaySanitize(order.Description, 100, "Payment Description"))
-	form.Set("billCurrency", order.Currency)
 	form.Set("billReturnUrl", returnURL)
 	form.Set("billCallbackUrl", callbackURL)
 	form.Set("billTo", order.CustomerName)
 	form.Set("billEmail", order.CustomerEmail)
-	form.Set("billPhone", "")
+	form.Set("billPhone", order.CustomerPhone)
 	form.Set("billExternalReferenceNo", order.OrderID)
 	form.Set("billAmount", toyyibpaySen(order.Amount))
 	form.Set("billPriceSetting", "1")
@@ -220,13 +228,13 @@ func toyyibpayBillCode(raw json.RawMessage) (code, apiErr string) {
 
 // toyyibpayTransaction is one entry of getBillTransactions' response.
 type toyyibpayTransaction struct {
-	BillPaymentStatus       json.RawMessage `json:"billpaymentStatus"`
-	BillExternalReferenceNo string          `json:"billExternalReferenceNo"`
+	BillPaymentStatus       flexString `json:"billpaymentStatus"`
+	BillExternalReferenceNo string     `json:"billExternalReferenceNo"`
 }
 
 // HandleWebhook parses the Toyyibpay callback (the form POST Toyyibpay sends
-// to billCallbackUrl with billcode / order_id) and re-verifies it exactly
-// (2 = pending, 3 = failed per Toyyibpay's docs) to failed.
+// to billCallbackUrl), using only its bill code: status and order id are read
+// back with getBillTransactions.
 func (g *ToyyibpayGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.userSecret == "" {
 		return paygate.OrderResult{}, fmt.Errorf("toyyibpay: user_secret required")
@@ -242,7 +250,6 @@ func (g *ToyyibpayGateway) HandleWebhook(ctx context.Context, payload []byte, he
 	if billCode == "" {
 		return paygate.OrderResult{}, fmt.Errorf("toyyibpay: the bill code is required")
 	}
-	orderID := form.Get("order_id")
 
 	verify := url.Values{}
 	verify.Set("userSecretKey", g.userSecret)
@@ -254,21 +261,29 @@ func (g *ToyyibpayGateway) HandleWebhook(ctx context.Context, payload []byte, he
 	var txns []toyyibpayTransaction
 	if err := json.Unmarshal(raw, &txns); err != nil || len(txns) == 0 {
 		var single toyyibpayTransaction
-		if json.Unmarshal(raw, &single) == nil && len(single.BillPaymentStatus) > 0 {
+		if json.Unmarshal(raw, &single) == nil && single.BillPaymentStatus != "" {
 			txns = append(txns, single)
 		}
 	}
 	if len(txns) == 0 {
 		return paygate.OrderResult{}, fmt.Errorf("toyyibpay: no transactions found for bill %s", billCode)
 	}
-	statusStr := strings.Trim(strings.TrimSpace(string(txns[0].BillPaymentStatus)), `"`)
-	statusID, _ := strconv.Atoi(statusStr)
+	// A bill lists every attempt. 1 = paid, 2 and 4 = pending, 3 = failed.
 	status := paygate.StatusFailed
-	if statusID == 1 {
-		status = paygate.StatusSucceeded
+	orderID := ""
+	for _, txn := range txns {
+		orderID = firstNonEmpty(orderID, txn.BillExternalReferenceNo)
+		switch txn.BillPaymentStatus {
+		case "1":
+			status = paygate.StatusSucceeded
+		case "2", "4":
+			if status == paygate.StatusFailed {
+				status = paygate.StatusPending
+			}
+		}
 	}
 	if orderID == "" {
-		orderID = txns[0].BillExternalReferenceNo
+		return paygate.OrderResult{}, fmt.Errorf("toyyibpay: bill %s has no order id: %w", billCode, paygate.ErrIgnored)
 	}
 	return paygate.OrderResult{
 		OrderID:       orderID,
@@ -280,7 +295,7 @@ func (g *ToyyibpayGateway) HandleWebhook(ctx context.Context, payload []byte, he
 
 // Refund — Toyyibpay exposes no refund API (refunds are processed from the
 func (g *ToyyibpayGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("toyyibpay: refunds not supported")
+	return refundUnsupported("toyyibpay")
 }
 
 func init() {

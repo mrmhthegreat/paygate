@@ -10,18 +10,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
 // PayTR (Turkey)
-// Iframe checkout: POST /api/payment/... → paytr_token; the customer
-// embeds https://www.paytr.com/odeme/guvenli/{paytr_token}.
+// Payment links: POST /odeme/api/link/create → link.
 // HTTP client only — no vendor SDK.
 // ============================================================
 
@@ -30,27 +28,21 @@ type PaytrGateway struct {
 	merchantID   string
 	merchantKey  string
 	merchantSalt string
-	mode         string // "sandbox" or "live" (parsed for settings parity; the
 }
 
-// New constructs a PaytrGateway from the merchant's stored settings.
+// NewPaytr constructs a PaytrGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
 //	merchant_id    — PayTR merchant ID
 //	merchant_key   — PayTR merchant key
 //	merchant_salt  — PayTR merchant salt
-//	mode           — "sandbox" or "live"
-//	enabled        — "1" / "0"
 func NewPaytr(settings map[string]string) paygate.PaymentGateway {
 	g := &PaytrGateway{}
 	if settings != nil {
 		g.merchantID = settings["merchant_id"]
 		g.merchantKey = settings["merchant_key"]
 		g.merchantSalt = settings["merchant_salt"]
-		if m := settings["mode"]; m != "" {
-			g.mode = m
-		}
 	}
 	return g
 }
@@ -76,7 +68,7 @@ func (g *PaytrGateway) paytrPost(ctx context.Context, path string, form url.Valu
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("paytr: http: %w", err)
 	}
@@ -93,20 +85,18 @@ func (g *PaytrGateway) paytrPost(ctx context.Context, path string, form url.Valu
 	return nil
 }
 
-// CreateCheckout creates a PayTR product payment link and returns the secure
-// payment URL.
+func notAlphanumeric(r rune) bool {
+	return (r < '0' || r > '9') && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z')
+}
+
+// CreateCheckout creates a PayTR payment link:
 //
-// {merchant_id, name, price, currency, max_installment, link_type: "product",
-// lang, paytr_token, user_name, email, callback_link, callback_id,
-// min_count: 1} where
+//	POST /odeme/api/link/create → {status: "success", id, link}
+//	paytr_token = base64(hmac_sha256(name + price + currency +
+//	    max_installment + link_type + lang + min_count + merchant_salt, merchant_key))
 //
-//	paytr_token = base64(hmac_sha256(
-//	    name . price . currency . max_installment . "product" . lang . "1"
-//	    . merchant_salt, merchant_key))
-//
-// The customer embeds
-// https://www.paytr.com/odeme/guvenli/{paytr_token} in an iframe, which is the
-// URL we return.
+// price is in 1/100 units. The order id travels as callback_id, which PayTR
+// limits to letters and digits.
 func (g *PaytrGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.merchantID == "" || g.merchantKey == "" || g.merchantSalt == "" {
 		return "", fmt.Errorf("paytr: merchant_id, merchant_key, and merchant_salt required")
@@ -125,71 +115,56 @@ func (g *PaytrGateway) CreateCheckout(ctx context.Context, order paygate.Order) 
 		return "", fmt.Errorf("paytr: currency %s is not supported by PayTR", order.Currency)
 	}
 
-	// max_installment = price is the default.
-	name := truncate(order.Description, 200)
+	name := clip(order.Description, 200)
 	callbackLink := order.WebhookURL
-	if callbackLink == "" {
-		callbackLink = order.RedirectURL
-	}
-	for _, m := range []struct{ field, value string }{
-		{"name", name},
-		{"user_name", order.CustomerName},
-		{"email", order.CustomerEmail},
-		{"callback_link", callbackLink},
-	} {
-		if m.value == "" {
-			return "", fmt.Errorf("paytr: required parameter missing: %s", m.field)
-		}
+	switch {
+	case len(name) < 4:
+		return "", fmt.Errorf("paytr: description must have at least 4 characters")
+	case callbackLink == "":
+		return "", fmt.Errorf("paytr: webhook_url required")
+	case order.OrderID == "" || len(order.OrderID) > 64 || strings.IndexFunc(order.OrderID, notAlphanumeric) >= 0:
+		return "", fmt.Errorf("paytr: order id must be 1 to 64 letters and digits")
 	}
 
-	price := order.Amount.IntPart()
-	maxInstallment := price
-	lang := "tr"
-	tokenStr := name + strconv.FormatInt(price, 10) + currency +
-		strconv.FormatInt(maxInstallment, 10) + "product" + lang + "1"
-	paytrToken := g.paytrHMAC(tokenStr + g.merchantSalt)
+	price := order.Amount.Shift(2).Round(0).String() // kuruş, cents
+	const maxInstallment, linkType, lang, minCount = "12", "product", "tr", "1"
 
 	form := url.Values{}
 	form.Set("merchant_id", g.merchantID)
 	form.Set("name", name)
-	form.Set("price", strconv.FormatInt(price, 10))
+	form.Set("price", price)
 	form.Set("currency", currency)
-	form.Set("max_installment", strconv.FormatInt(maxInstallment, 10))
-	form.Set("link_type", "product")
+	form.Set("max_installment", maxInstallment)
+	form.Set("link_type", linkType)
 	form.Set("lang", lang)
-	form.Set("paytr_token", paytrToken)
-	form.Set("user_name", order.CustomerName)
-	form.Set("email", order.CustomerEmail)
+	form.Set("min_count", minCount)
+	form.Set("max_count", "1") // sell the link once
 	form.Set("callback_link", callbackLink)
 	form.Set("callback_id", order.OrderID)
-	form.Set("min_count", "1")
+	form.Set("paytr_token", g.paytrHMAC(
+		name+price+currency+maxInstallment+linkType+lang+minCount+g.merchantSalt))
 
 	var out struct {
 		Status string `json:"status"`
 		ErrMsg string `json:"err_msg"`
+		Link   string `json:"link"`
 	}
 	if err := g.paytrPost(ctx, "/odeme/api/link/create", form, &out); err != nil {
 		return "", err
 	}
-	if out.Status == "error" {
-		msg := out.ErrMsg
-		if msg == "" {
-			msg = "unknown error"
-		}
-		return "", fmt.Errorf("paytr: %s", msg)
+	if out.Status != "success" || out.Link == "" {
+		return "", fmt.Errorf("paytr: %s", firstNonEmpty(out.ErrMsg, "payment link creation failed"))
 	}
-	if out.Status == "failed" {
-		return "", fmt.Errorf("paytr: payment link creation failed")
-	}
-	return paytrAPIBase + "/odeme/guvenli/" + paytrToken, nil
+	return out.Link, nil
 }
 
-// HandleWebhook verifies the PayTR callback and parses the notification.
+// HandleWebhook verifies PayTR's callback. The hash of a payment link is
 //
-// the order succeeded, anything else is failed (the link flow carries no
-// callback signature). Classic PayTR iframe callbacks POST a base64
-// HMAC-SHA256 `hash` over merchant_oid + status + total_amount + fail_reason +
-// retry_count + installments + merchant_salt — we verify it when present.
+//	base64(hmac_sha256(callback_id + merchant_oid + merchant_salt + status + total_amount, merchant_key))
+//
+// and the iFrame API uses the same without callback_id. PayTR repeats the
+// callback until the response body is exactly "OK", which paygate.Handler
+// sends.
 func (g *PaytrGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.merchantKey == "" || g.merchantSalt == "" {
 		return paygate.OrderResult{}, fmt.Errorf("paytr: merchant_key and merchant_salt required")
@@ -198,48 +173,35 @@ func (g *PaytrGateway) HandleWebhook(ctx context.Context, payload []byte, header
 	if err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("paytr: invalid callback payload: %w", err)
 	}
-
-	merchantOID := form.Get("merchant_oid")
-	if merchantOID == "" {
-		merchantOID = form.Get("order_id") // link-flow redirect param
-	}
-	if merchantOID == "" {
-		merchantOID = form.Get("callback_id") // PayTR echoes the callback id
-	}
+	callbackID, merchantOID := form.Get("callback_id"), form.Get("merchant_oid")
 	if merchantOID == "" {
 		return paygate.OrderResult{}, fmt.Errorf("paytr: merchant_oid missing in callback")
 	}
-
-	if hash := form.Get("hash"); hash != "" {
-		hashStr := merchantOID + form.Get("status") + form.Get("total_amount") +
-			form.Get("fail_reason") + form.Get("retry_count") + form.Get("installments") +
-			g.merchantSalt
-		if hash != g.paytrHMAC(hashStr) {
-			return paygate.OrderResult{}, fmt.Errorf("paytr: callback hash mismatch")
-		}
+	expected := g.paytrHMAC(callbackID + merchantOID + g.merchantSalt +
+		form.Get("status") + form.Get("total_amount"))
+	if !hmac.Equal([]byte(expected), []byte(form.Get("hash"))) {
+		return paygate.OrderResult{}, fmt.Errorf("paytr: callback hash missing or wrong")
 	}
 
-	successParam := form.Get("success")
-	success := successParam != "" && successParam != "0"
 	status := paygate.StatusFailed
-	if form.Get("status") == "success" || success {
+	if form.Get("status") == "success" {
 		status = paygate.StatusSucceeded
 	}
-
-	// PayTR tracks the transaction by merchant_oid (our order reference).
 	return paygate.OrderResult{
-		OrderID:       merchantOID,
+		OrderID:       firstNonEmpty(callbackID, merchantOID),
 		PaymentStatus: status,
-		TransactionID: merchantOID,
+		TransactionID: merchantOID, // refunds need it
 		RawResponse:   payload,
 	}, nil
 }
 
-// Refund issues a PayTR refund via POST /odeme/iade:
+// Refund issues a refund:
 //
-//	{merchant_id, merchant_oid, refund_amount (kuruş), paytr_token =
-//	 base64(hmac_sha256(merchant_id . merchant_oid . refund_amount .
-//	 merchant_salt, merchant_key))}
+//	POST /odeme/iade {merchant_id, merchant_oid, return_amount: "11.97", paytr_token}
+//	paytr_token = base64(hmac_sha256(merchant_id + merchant_oid + return_amount +
+//	    merchant_salt, merchant_key))
+//
+// order.TransactionID must be the merchant_oid from the webhook result.
 func (g *PaytrGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.merchantID == "" || g.merchantKey == "" || g.merchantSalt == "" {
 		return fmt.Errorf("paytr: merchant_id, merchant_key, and merchant_salt required")
@@ -249,17 +211,14 @@ func (g *PaytrGateway) Refund(ctx context.Context, order paygate.Order, amount d
 	}
 	merchantOID := order.TransactionID
 	if merchantOID == "" {
-		merchantOID = order.OrderID
+		return fmt.Errorf("paytr: no merchant_oid known for order %s", order.OrderID)
 	}
-	// PayTR expects amounts in kuruş (1/100 TRY) as an integer.
-	kurus := amount.Mul(decimal.NewFromInt(100)).IntPart()
-	kurusStr := strconv.FormatInt(kurus, 10)
-
+	value := amount.StringFixed(2)
 	form := url.Values{}
 	form.Set("merchant_id", g.merchantID)
 	form.Set("merchant_oid", merchantOID)
-	form.Set("refund_amount", kurusStr)
-	form.Set("paytr_token", g.paytrHMAC(g.merchantID+merchantOID+kurusStr+g.merchantSalt))
+	form.Set("return_amount", value)
+	form.Set("paytr_token", g.paytrHMAC(g.merchantID+merchantOID+value+g.merchantSalt))
 
 	var out struct {
 		Status string `json:"status"`
@@ -269,11 +228,7 @@ func (g *PaytrGateway) Refund(ctx context.Context, order paygate.Order, amount d
 		return err
 	}
 	if out.Status != "success" {
-		msg := out.ErrMsg
-		if msg == "" {
-			msg = "refund request rejected"
-		}
-		return fmt.Errorf("paytr: %s", msg)
+		return fmt.Errorf("paytr: %s", firstNonEmpty(out.ErrMsg, "refund request rejected"))
 	}
 	return nil
 }

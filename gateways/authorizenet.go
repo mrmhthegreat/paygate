@@ -10,12 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -40,7 +39,6 @@ type AuthorizenetGateway struct {
 //	transaction_key — Authorize.Net transaction key
 //	signature_key   — Authorize.Net signature key (webhooks)
 //	mode            — "sandbox" or "live"
-//	enabled         — "1" / "0"
 func NewAuthorizenet(settings map[string]string) paygate.PaymentGateway {
 	g := &AuthorizenetGateway{mode: "sandbox"}
 	if settings != nil {
@@ -91,11 +89,20 @@ type authorizenetCustomer struct {
 	Email string `json:"email,omitempty"`
 }
 
+// authorizenetPayment identifies the card a refund goes back to.
+type authorizenetPayment struct {
+	CreditCard struct {
+		CardNumber     string `json:"cardNumber"`
+		ExpirationDate string `json:"expirationDate"`
+	} `json:"creditCard"`
+}
+
 // authorizenetTransactionRequest is the transactionRequest body shared by the
 // hosted-payment-page and refundTransaction requests.
 type authorizenetTransactionRequest struct {
 	TransactionType string                `json:"transactionType"`
 	Amount          string                `json:"amount"`
+	Payment         *authorizenetPayment  `json:"payment,omitempty"`
 	RefTransID      string                `json:"refTransId,omitempty"`
 	Order           *authorizenetOrder    `json:"order,omitempty"`
 	Customer        *authorizenetCustomer `json:"customer,omitempty"`
@@ -123,7 +130,7 @@ func (g *AuthorizenetGateway) authorizenetCall(ctx context.Context, request any,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("authorizenet: http: %w", err)
 	}
@@ -166,8 +173,8 @@ func (g *AuthorizenetGateway) authorizenetCall(ctx context.Context, request any,
 //
 // createTransactionRequest/authCaptureTransaction); the Go interface is
 // redirect-based, so we use the same transactionRequest inside a
-// getHostedPaymentPageRequest and redirect the customer to
-// https://(test|accept).authorize.net/payment/payment?id={token}.
+// getHostedPaymentPageRequest and POST the customer's browser to
+// https://(test|accept).authorize.net/payment/payment with the token.
 func (g *AuthorizenetGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.apiLoginID == "" || g.transactionKey == "" {
 		return "", fmt.Errorf("authorizenet: api_login_id and transaction_key required")
@@ -175,21 +182,22 @@ func (g *AuthorizenetGateway) CreateCheckout(ctx context.Context, order paygate.
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("authorizenet: amount must be positive")
 	}
-	returnURL := order.WebhookURL
-	if returnURL == "" {
-		returnURL = order.RedirectURL
+	if len(order.OrderID) > 20 {
+		// It travels as the invoice number, which is how webhooks find the order.
+		return "", fmt.Errorf("authorizenet: order id longer than 20 characters")
 	}
+	returnURL := firstNonEmpty(order.RedirectURL, order.WebhookURL)
 
 	tr := authorizenetTransactionRequest{
 		TransactionType: "authCaptureTransaction",
 		Amount:          order.Amount.StringFixed(2),
-		Order:           &authorizenetOrder{InvoiceNumber: order.OrderID, Description: order.Description},
+		Order:           &authorizenetOrder{InvoiceNumber: order.OrderID, Description: clip(order.Description, 255)},
 	}
 	if order.CustomerEmail != "" {
 		tr.Customer = &authorizenetCustomer{Email: order.CustomerEmail}
 	}
 	// hostedPaymentReturnOptions is a JSON-encoded setting value pointing the
-	// hosted page back at our webhook/callback route.
+	// customer back to the shop.
 	returnOpts, _ := json.Marshal(map[string]any{
 		"showReceipt":   false,
 		"url":           returnURL,
@@ -210,7 +218,7 @@ func (g *AuthorizenetGateway) CreateCheckout(ctx context.Context, order paygate.
 	}{}
 	reqBody.GetHostedPaymentPageRequest.MerchantAuthentication =
 		authorizenetAuth{Name: g.apiLoginID, TransactionKey: g.transactionKey}
-	reqBody.GetHostedPaymentPageRequest.RefID = truncate(order.OrderID, 20) // refId max 20 chars
+	reqBody.GetHostedPaymentPageRequest.RefID = order.OrderID
 	reqBody.GetHostedPaymentPageRequest.TransactionRequest = tr
 	reqBody.GetHostedPaymentPageRequest.HostedPaymentSettings.Setting = []authorizenetSetting{
 		{SettingName: "hostedPaymentReturnOptions", SettingValue: string(returnOpts)},
@@ -229,7 +237,8 @@ func (g *AuthorizenetGateway) CreateCheckout(ctx context.Context, order paygate.
 	if g.mode == "live" {
 		checkoutURL = authorizenetLiveCheckoutURL
 	}
-	return checkoutURL + "?id=" + url.QueryEscape(out.Token), nil
+	// The page takes the token as a form POST only.
+	return postForm(checkoutURL, []formField{{"token", out.Token}}), nil
 }
 
 // authorizenetNotification is the subset of the net.authorize webhook
@@ -250,8 +259,8 @@ type authorizenetNotification struct {
 // HandleWebhook verifies the X-ANET-Signature header (HMAC-SHA512 of the raw
 // body with the signature key, hex, prefixed "sha512=") and normalizes the
 // mapping follows the Authorize.Net notification docs:
-// paygate.captureCreated/authcaptureCreated → succeeded,
-// paygate.refundCreated → refunded, paygate.voided/declined → failed.
+// payment.authcapture.created, payment.priorAuthCapture.created → succeeded,
+// payment.refund.created → refunded, payment.void.created, fraud.declined → failed.
 func (g *AuthorizenetGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
 	if g.signatureKey == "" {
 		return paygate.OrderResult{}, fmt.Errorf("authorizenet: signature_key not configured")
@@ -264,7 +273,7 @@ func (g *AuthorizenetGateway) HandleWebhook(ctx context.Context, payload []byte,
 	mac := hmac.New(sha512.New, []byte(g.signatureKey))
 	mac.Write(payload)
 	expected := hex.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(expected), []byte(sig)) {
+	if !hmac.Equal([]byte(expected), []byte(strings.ToLower(sig))) { // sent in upper case
 		return paygate.OrderResult{}, fmt.Errorf("authorizenet: webhook signature mismatch")
 	}
 
@@ -277,7 +286,7 @@ func (g *AuthorizenetGateway) HandleWebhook(ctx context.Context, payload []byte,
 		orderID = notif.Payload.Order.InvoiceNumber
 	}
 	if orderID == "" {
-		return paygate.OrderResult{}, fmt.Errorf("authorizenet: invoice number missing in notification")
+		return paygate.OrderResult{}, fmt.Errorf("authorizenet: %s has no invoice number: %w", notif.EventType, paygate.ErrIgnored)
 	}
 
 	status := paygate.StatusPending
@@ -287,8 +296,7 @@ func (g *AuthorizenetGateway) HandleWebhook(ctx context.Context, payload []byte,
 		status = paygate.StatusRefunded
 	case strings.Contains(event, "void"), strings.Contains(event, "declined"):
 		status = paygate.StatusFailed
-	case strings.Contains(event, "capture"):
-		// paygate.captureCreated / net.authorize.paygate.authcapture.created.
+	case strings.Contains(strings.ToLower(event), "capture"):
 		status = paygate.StatusSucceeded
 	}
 
@@ -300,10 +308,39 @@ func (g *AuthorizenetGateway) HandleWebhook(ctx context.Context, payload []byte,
 	}, nil
 }
 
-// Refund issues a refundTransaction against the original charge.
-//
-// POST createTransactionRequest with transactionType "refundTransaction",
-// amount and refTransId = the original transaction id (order.TransactionID).
+// authorizenetCardLast4 looks up the last four card digits of a transaction,
+// which refundTransaction requires.
+func (g *AuthorizenetGateway) authorizenetCardLast4(ctx context.Context, transID string) (string, error) {
+	reqBody := struct {
+		Request struct {
+			MerchantAuthentication authorizenetAuth `json:"merchantAuthentication"`
+			TransID                string           `json:"transId"`
+		} `json:"getTransactionDetailsRequest"`
+	}{}
+	reqBody.Request.MerchantAuthentication = authorizenetAuth{Name: g.apiLoginID, TransactionKey: g.transactionKey}
+	reqBody.Request.TransID = transID
+	var out struct {
+		Transaction struct {
+			Payment struct {
+				CreditCard struct {
+					CardNumber string `json:"cardNumber"` // "XXXX1111"
+				} `json:"creditCard"`
+			} `json:"payment"`
+		} `json:"transaction"`
+	}
+	if err := g.authorizenetCall(ctx, reqBody, &out); err != nil {
+		return "", err
+	}
+	card := out.Transaction.Payment.CreditCard.CardNumber
+	if len(card) < 4 {
+		return "", fmt.Errorf("authorizenet: transaction %s was not paid by card", transID)
+	}
+	return card[len(card)-4:], nil
+}
+
+// Refund issues a refundTransaction against the original charge. A zero
+// amount refunds order.Amount. Authorize.Net only refunds settled
+// transactions; settlement runs once a day.
 func (g *AuthorizenetGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.apiLoginID == "" || g.transactionKey == "" {
 		return fmt.Errorf("authorizenet: api_login_id and transaction_key required")
@@ -315,6 +352,16 @@ func (g *AuthorizenetGateway) Refund(ctx context.Context, order paygate.Order, a
 	if amount.LessThanOrEqual(decimal.Zero) {
 		amount = order.Amount // full refund
 	}
+	if amount.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("authorizenet: refund amount must be positive")
+	}
+	last4, err := g.authorizenetCardLast4(ctx, transID)
+	if err != nil {
+		return err
+	}
+	payment := &authorizenetPayment{}
+	payment.CreditCard.CardNumber = last4
+	payment.CreditCard.ExpirationDate = "XXXX"
 
 	reqBody := struct {
 		CreateTransactionRequest struct {
@@ -327,16 +374,30 @@ func (g *AuthorizenetGateway) Refund(ctx context.Context, order paygate.Order, a
 	reqBody.CreateTransactionRequest.TransactionRequest = authorizenetTransactionRequest{
 		TransactionType: "refundTransaction",
 		Amount:          amount.StringFixed(2),
+		Payment:         payment,
 		RefTransID:      transID,
 	}
 
 	var out struct {
 		TransactionResponse struct {
 			ResponseCode string `json:"responseCode"`
-			TransID      string `json:"transId"`
+			Errors       []struct {
+				ErrorText string `json:"errorText"`
+			} `json:"errors"`
 		} `json:"transactionResponse"`
 	}
-	return g.authorizenetCall(ctx, reqBody, &out)
+	if err := g.authorizenetCall(ctx, reqBody, &out); err != nil {
+		return err
+	}
+	// The envelope can say Ok while the transaction itself was refused.
+	if tr := out.TransactionResponse; tr.ResponseCode != "1" {
+		msg := "response code " + tr.ResponseCode
+		if len(tr.Errors) > 0 {
+			msg = tr.Errors[0].ErrorText
+		}
+		return fmt.Errorf("authorizenet: refund refused: %s", msg)
+	}
+	return nil
 }
 
 func init() {

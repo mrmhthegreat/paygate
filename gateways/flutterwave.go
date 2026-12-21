@@ -3,17 +3,17 @@ package gateways
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -24,27 +24,20 @@ import (
 
 // FlutterwaveGateway implements paygate.PaymentGateway for Flutterwave.
 type FlutterwaveGateway struct {
-	publicKey     string // FLWPUBK-..
-	secretKey     string // FLWSECK-..
-	encryptionKey string
-	webhookHash   string // protects the Verif-Hash header
+	secretKey   string // FLWSECK-..
+	webhookHash string // protects the Verif-Hash header
 }
 
 // NewFlutterwave constructs a FlutterwaveGateway from the merchant's stored settings.
 //
 // Settings keys:
 //
-//	public_key     — Flutterwave public key
 //	secret_key     — Flutterwave secret key
-//	encryption_key — Flutterwave encryption key
 //	webhook_hash   — Flutterwave webhook secret hash
-//	enabled        — "1" / "0"
 func NewFlutterwave(settings map[string]string) paygate.PaymentGateway {
 	g := &FlutterwaveGateway{}
 	if settings != nil {
-		g.publicKey = settings["public_key"]
 		g.secretKey = settings["secret_key"]
-		g.encryptionKey = settings["encryption_key"]
 		g.webhookHash = settings["webhook_hash"]
 	}
 	return g
@@ -54,13 +47,6 @@ func (g *FlutterwaveGateway) Name() string { return "flutterwave" }
 
 // flutterwaveAPIBase is overridable for tests.
 var flutterwaveAPIBase = "https://api.flutterwave.com/v3"
-
-// before starting a payment (planPayWithFlutterwave).
-var flutterwaveSupportedCurrencies = map[string]bool{
-	"GBP": true, "CAD": true, "XAF": true, "COP": true, "EGP": true, "EUR": true,
-	"GHS": true, "USD": true, "KES": true, "IRN": true, "NGN": true, "RWF": true,
-	"SLL": true, "ZAR": true, "TZS": true, "UGX": true, "XOF": true, "ZMW": true,
-}
 
 // flutterwaveCall performs one Bearer-authenticated JSON REST call.
 func (g *FlutterwaveGateway) flutterwaveCall(ctx context.Context, method, path string, body any, out any) error {
@@ -81,7 +67,7 @@ func (g *FlutterwaveGateway) flutterwaveCall(ctx context.Context, method, path s
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("flutterwave: http: %w", err)
 	}
@@ -110,11 +96,8 @@ func (g *FlutterwaveGateway) flutterwaveCall(ctx context.Context, method, path s
 // customizations{title}) with the secret key, binding the order id in the
 // redirect route.
 func (g *FlutterwaveGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
-	if g.publicKey == "" || g.secretKey == "" {
-		return "", fmt.Errorf("flutterwave: public_key and secret_key required")
-	}
-	if !flutterwaveSupportedCurrencies[strings.ToUpper(order.Currency)] {
-		return "", fmt.Errorf("flutterwave: currency %s is not supported", order.Currency)
+	if g.secretKey == "" {
+		return "", fmt.Errorf("flutterwave: secret_key required")
 	}
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("flutterwave: amount must be positive")
@@ -126,9 +109,9 @@ func (g *FlutterwaveGateway) CreateCheckout(ctx context.Context, order paygate.O
 	}
 	payload := map[string]any{
 		"tx_ref":       order.OrderID,
-		"amount":       order.Amount,
+		"amount":       jsonAmount(order.Amount),
 		"currency":     order.Currency,
-		"redirect_url": order.WebhookURL,
+		"redirect_url": firstNonEmpty(order.RedirectURL, order.WebhookURL),
 		"customer": map[string]string{
 			"email": order.CustomerEmail,
 			"name":  order.CustomerName,
@@ -155,103 +138,67 @@ func (g *FlutterwaveGateway) CreateCheckout(ctx context.Context, order paygate.O
 	return out.Data.Link, nil
 }
 
-// HandleWebhook verifies a Flutterwave callback. Two flows are handled:
-//   - the browser redirect to paygate.flutterwave.status with
-//     status/tx_ref/transaction_id parameters (no signature — the customer
-//     browser cannot be trusted anyway), and
-//     GET /v3/transactions/{id}/verify and requiring data.status
-//     "successful" before marking the order succeeded.
-//
-// Server-to-server webhooks additionally carry the Verif-Hash header, which
-// must equal the configured webhook hash when present.
+// HandleWebhook accepts Flutterwave's JSON webhook and the parameters of the
+// browser redirect. Neither is trusted: the transaction is always fetched
+// again with GET /v3/transactions/{id}/verify, and the order id and status
+// come from that response. A Verif-Hash header is checked first when
+// webhook_hash is configured.
 func (g *FlutterwaveGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
-	if sig := headers.Get("Verif-Hash"); sig != "" {
-		if g.webhookHash == "" {
-			return paygate.OrderResult{}, fmt.Errorf("flutterwave: webhook_hash not configured")
-		}
-		if sig != g.webhookHash {
+	trimmed := strings.TrimSpace(string(payload))
+	txnID := ""
+	if strings.HasPrefix(trimmed, "{") {
+		if g.webhookHash != "" &&
+			subtle.ConstantTimeCompare([]byte(headers.Get("Verif-Hash")), []byte(g.webhookHash)) != 1 {
 			return paygate.OrderResult{}, fmt.Errorf("flutterwave: webhook hash mismatch")
 		}
-	}
-
-	orderID := ""
-	txnID := ""
-	status := ""
-
-	trimmed := strings.TrimSpace(string(payload))
-	if strings.HasPrefix(trimmed, "{") {
-		// JSON webhook: {"event": "charge.completed", "data": {id, tx_ref,
-		// status, ...}}.
 		var event struct {
-			Event string `json:"event"`
-			Data  struct {
-				ID     int64  `json:"id"`
-				TxRef  string `json:"tx_ref"`
-				Status string `json:"status"`
+			Data struct {
+				ID flexString `json:"id"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(payload, &event); err != nil {
 			return paygate.OrderResult{}, fmt.Errorf("flutterwave: invalid webhook payload: %w", err)
 		}
-		orderID = event.Data.TxRef
-		txnID = strconv.FormatInt(event.Data.ID, 10)
-		status = event.Data.Status
+		txnID = string(event.Data.ID)
 	} else {
-		form, err := url.ParseQuery(string(payload))
+		form, err := url.ParseQuery(trimmed)
 		if err != nil {
 			return paygate.OrderResult{}, fmt.Errorf("flutterwave: invalid callback payload: %w", err)
 		}
-		orderID = form.Get("tx_ref")
 		txnID = form.Get("transaction_id")
-		if txnID == "" {
-			txnID = form.Get("txn_id")
-		}
-		status = form.Get("status")
 	}
-
-	result := paygate.OrderResult{
-		OrderID:       orderID,
-		TransactionID: txnID,
-		RawResponse:   payload,
+	if txnID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("flutterwave: transaction id missing in callback")
 	}
-	// the amount, so neither does the port.
-	if status != "successful" || txnID == "" || txnID == "0" {
-		result.PaymentStatus = paygate.StatusFailed
-		return result, nil
-	}
-
-	verified, err := g.flutterwaveVerify(ctx, txnID)
-	if err != nil {
-		return paygate.OrderResult{}, err
-	}
-	if verified {
-		result.PaymentStatus = paygate.StatusSucceeded
-	} else {
-		result.PaymentStatus = paygate.StatusFailed
-	}
-	return result, nil
-}
-
-// flutterwaveVerify re-checks a transaction via
-// GET /v3/transactions/{id}/verify — the exact call of
-func (g *FlutterwaveGateway) flutterwaveVerify(ctx context.Context, txnID string) (bool, error) {
 	if g.secretKey == "" {
-		return false, fmt.Errorf("flutterwave: secret_key not configured")
+		return paygate.OrderResult{}, fmt.Errorf("flutterwave: secret_key not configured")
 	}
+
 	var out struct {
-		Status string `json:"status"`
-		Data   struct {
+		Data struct {
 			Status string `json:"status"`
 			TxRef  string `json:"tx_ref"`
 		} `json:"data"`
 	}
 	if err := g.flutterwaveCall(ctx, http.MethodGet, "/transactions/"+url.PathEscape(txnID)+"/verify", nil, &out); err != nil {
-		return false, err
+		return paygate.OrderResult{}, err
 	}
-	return out.Data.Status == "successful", nil
+	if out.Data.TxRef == "" {
+		return paygate.OrderResult{}, fmt.Errorf("flutterwave: tx_ref missing in verify response")
+	}
+	status := paygate.StatusPending
+	switch out.Data.Status {
+	case "successful":
+		status = paygate.StatusSucceeded
+	case "failed":
+		status = paygate.StatusFailed
+	}
+	return paygate.OrderResult{
+		OrderID: out.Data.TxRef, PaymentStatus: status, TransactionID: txnID, RawResponse: payload,
+	}, nil
 }
 
-// this ports Flutterwave's public refund endpoint:
+// Refund issues a full or partial refund:
 // POST /v3/transactions/{id}/refund with {amount}.
 func (g *FlutterwaveGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.secretKey == "" {
@@ -269,7 +216,7 @@ func (g *FlutterwaveGateway) Refund(ctx context.Context, order paygate.Order, am
 		Message string `json:"message"`
 	}
 	if err := g.flutterwaveCall(ctx, http.MethodPost, "/transactions/"+url.PathEscape(txnID)+"/refund",
-		map[string]any{"amount": amount}, &out); err != nil {
+		map[string]any{"amount": jsonAmount(amount)}, &out); err != nil {
 		return err
 	}
 	if out.Status != "success" {

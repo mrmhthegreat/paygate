@@ -12,7 +12,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -22,7 +22,6 @@ import (
 // FedapayGateway implements paygate.PaymentGateway for Fedapay.
 type FedapayGateway struct {
 	secretKey string
-	publicKey string
 	mode      string // "sandbox" or "live"
 }
 
@@ -31,14 +30,11 @@ type FedapayGateway struct {
 // Settings keys:
 //
 //	secret_key  — Fedapay secret key (sk_)
-//	public_key  — Fedapay public key (pk_)
 //	mode        — "sandbox" or "live"
-//	enabled     — "1" / "0"
 func NewFedapay(settings map[string]string) paygate.PaymentGateway {
 	g := &FedapayGateway{mode: "sandbox"}
 	if settings != nil {
 		g.secretKey = settings["secret_key"]
-		g.publicKey = settings["public_key"]
 		if m := settings["mode"]; m != "" {
 			g.mode = m
 		}
@@ -82,7 +78,7 @@ func (g *FedapayGateway) fedapayCall(ctx context.Context, method, path string, b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("fedapay: http: %w", err)
 	}
@@ -118,8 +114,8 @@ func (g *FedapayGateway) fedapayCall(ctx context.Context, method, path string, b
 }
 
 // CreateCheckout creates a FedaPay transaction and returns its payment_url.
-// {description, amount (integer minor units), currency: {iso}, callback_url,
-// cancel_url}; the transaction object comes back under the "v1/transaction"
+// {description, amount (an integer; whole francs for XOF), currency: {iso},
+// callback_url, custom_metadata}; the transaction object comes back under the "v1/transaction"
 // key and the customer is redirected to its payment_url.
 func (g *FedapayGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if g.secretKey == "" {
@@ -131,29 +127,24 @@ func (g *FedapayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("fedapay: amount must be positive")
 	}
-	cents := order.Amount.Mul(decimal.NewFromInt(100)).Round(0).IntPart()
-
 	description := order.Description
 	if description == "" {
 		description = "Payment"
 	}
 
-	// status handler can find the order again.
-	callbackURL := order.WebhookURL
-	if order.OrderID != "" {
-		sep := "?"
-		if strings.Contains(order.WebhookURL, "?") {
-			sep = "&"
-		}
-		callbackURL += sep + "order_id=" + url.QueryEscape(order.OrderID)
-	}
-
 	payload := map[string]any{
 		"description":  description,
-		"amount":       cents,
+		"amount":       paygate.MinorUnits(order.Amount, order.Currency),
 		"currency":     map[string]string{"iso": strings.ToUpper(order.Currency)},
-		"callback_url": callbackURL,
-		"cancel_url":   callbackURL,
+		"callback_url": firstNonEmpty(order.WebhookURL, order.RedirectURL),
+		// Read back in HandleWebhook to find the order.
+		"custom_metadata": map[string]string{"order_id": order.OrderID},
+	}
+	if order.CustomerEmail != "" {
+		first, last := splitName(order.CustomerName)
+		payload["customer"] = map[string]string{
+			"email": order.CustomerEmail, "firstname": first, "lastname": last,
+		}
 	}
 	var out struct {
 		V1Transaction struct {
@@ -168,105 +159,89 @@ func (g *FedapayGateway) CreateCheckout(ctx context.Context, order paygate.Order
 	if out.V1Transaction.ID == "" {
 		return "", fmt.Errorf("fedapay: invalid transaction response")
 	}
-	if out.V1Transaction.PaymentURL == "" {
-		return "", fmt.Errorf("fedapay: payment URL not found in transaction response")
+	if out.V1Transaction.PaymentURL != "" {
+		return out.V1Transaction.PaymentURL, nil
 	}
-	return out.V1Transaction.PaymentURL, nil
+	// The payment page is otherwise created by a separate call.
+	var token struct {
+		URL string `json:"url"`
+	}
+	if err := g.fedapayCall(ctx, http.MethodPost,
+		"/transactions/"+url.PathEscape(out.V1Transaction.ID.String())+"/token", nil, &token); err != nil {
+		return "", err
+	}
+	if token.URL == "" {
+		return "", fmt.Errorf("fedapay: payment URL missing in token response")
+	}
+	return token.URL, nil
 }
 
-// HandleWebhook confirms a FedaPay transaction.
-// the order_id from the callback URL and re-fetches the transaction (kept in
-// the session at initialize time) via
-// accepting only status "approved" or "transferred"
-// the redirect callback carries the order_id threaded through the
-// callback_url, and dashboard webhooks POST a JSON event with the transaction
-// embedded — either way the status is re-fetched from the authenticated API
-// whenever the transaction id is known, so it never comes from the payload
-// alone
+// HandleWebhook takes only the transaction id from the callback, either a
+// JSON event or the id parameter of the browser return, and reads the status
+// and order id back from the API.
 func (g *FedapayGateway) HandleWebhook(ctx context.Context, payload []byte, headers http.Header) (paygate.OrderResult, error) {
-	orderID := ""
+	if g.secretKey == "" {
+		return paygate.OrderResult{}, fmt.Errorf("fedapay: secret_key required")
+	}
 	txnID := ""
-	status := ""
-
-	trimmed := strings.TrimSpace(string(payload))
-	if strings.HasPrefix(trimmed, "{") {
-		// JSON webhook event: {"event"/"type": ..., "data": {transaction}} —
-		// the transaction may sit at data, data.object or data.transaction.
+	if strings.HasPrefix(strings.TrimSpace(string(payload)), "{") {
+		type object struct {
+			ID flexString `json:"id"`
+		}
 		var event struct {
-			Event string          `json:"event"`
-			Type  string          `json:"type"`
-			Data  json.RawMessage `json:"data"`
+			Entity object `json:"entity"`
+			Data   struct {
+				object
+				Object      object `json:"object"`
+				Transaction object `json:"transaction"`
+			} `json:"data"`
 		}
 		if err := json.Unmarshal(payload, &event); err != nil {
 			return paygate.OrderResult{}, fmt.Errorf("fedapay: invalid webhook payload: %w", err)
 		}
-		var txn struct {
-			ID     json.Number `json:"id"`
-			Status string      `json:"status"`
-		}
-		candidates := []json.RawMessage{event.Data}
-		for _, key := range []string{"object", "transaction"} {
-			var inner map[string]json.RawMessage
-			if event.Data != nil && json.Unmarshal(event.Data, &inner) == nil && inner[key] != nil {
-				candidates = append(candidates, inner[key])
-			}
-		}
-		for _, c := range candidates {
-			if len(c) > 0 && json.Unmarshal(c, &txn) == nil && txn.ID != "" {
-				break
-			}
-		}
-		txnID = txn.ID.String()
-		status = txn.Status
+		txnID = firstNonEmpty(string(event.Entity.ID), string(event.Data.Transaction.ID),
+			string(event.Data.Object.ID), string(event.Data.ID))
 	} else {
 		form, err := url.ParseQuery(string(payload))
 		if err != nil {
 			return paygate.OrderResult{}, fmt.Errorf("fedapay: invalid callback payload: %w", err)
 		}
-		orderID = form.Get("order_id")
-		txnID = form.Get("transaction_id")
-		if txnID == "" {
-			txnID = form.Get("id")
-		}
-		status = form.Get("status")
+		txnID = firstNonEmpty(form.Get("id"), form.Get("transaction_id"))
+	}
+	if txnID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("fedapay: transaction id missing in callback")
 	}
 
-	if txnID != "" && g.secretKey != "" {
-		var fetched struct {
-			V1Transaction struct {
-				ID     json.Number `json:"id"`
-				Status string      `json:"status"`
-			} `json:"v1/transaction"`
-		}
-		if err := g.fedapayCall(ctx, http.MethodGet, "/transactions/"+url.PathEscape(txnID), nil, &fetched); err == nil {
-			if fetched.V1Transaction.ID != "" {
-				txnID = fetched.V1Transaction.ID.String()
-			}
-			if fetched.V1Transaction.Status != "" {
-				status = fetched.V1Transaction.Status
-			}
-		}
+	var fetched struct {
+		V1Transaction struct {
+			Status            string  `json:"status"`
+			MerchantReference string  `json:"merchant_reference"`
+			CustomMetadata    flexMap `json:"custom_metadata"`
+		} `json:"v1/transaction"`
 	}
-
-	result := paygate.OrderResult{
-		OrderID:       orderID,
-		TransactionID: txnID,
-		RawResponse:   payload,
+	if err := g.fedapayCall(ctx, http.MethodGet, "/transactions/"+url.PathEscape(txnID), nil, &fetched); err != nil {
+		return paygate.OrderResult{}, err
 	}
-	switch strings.ToLower(status) {
-	case "approved", "transferred", "paid":
-		result.PaymentStatus = paygate.StatusSucceeded
-	case "declined", "canceled", "cancelled", "failed":
-		result.PaymentStatus = paygate.StatusFailed
-	default:
-		// "pending", "initiated" and unknown statuses stay pending.
-		result.PaymentStatus = paygate.StatusPending
+	txn := fetched.V1Transaction
+	orderID := firstNonEmpty(txn.CustomMetadata["order_id"], txn.MerchantReference)
+	if orderID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("fedapay: transaction %s has no order id: %w", txnID, paygate.ErrIgnored)
 	}
-	return result, nil
+	status := paygate.StatusPending
+	switch strings.ToLower(txn.Status) {
+	case "approved", "transferred":
+		status = paygate.StatusSucceeded
+	case "refunded", "approved_partially_refunded", "transferred_partially_refunded":
+		status = paygate.StatusRefunded
+	case "declined", "canceled", "cancelled", "failed", "expired":
+		status = paygate.StatusFailed
+	}
+	return paygate.OrderResult{
+		OrderID: orderID, PaymentStatus: status, TransactionID: txnID, RawResponse: payload,
+	}, nil
 }
 
-// this ports FedaPay's public refund API:
-// POST /v1/transactions/{id}/refunds with {amount} (integer minor units).
+// Refund issues a refund: POST /v1/transactions/{id}/refunds with {amount}.
 func (g *FedapayGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.secretKey == "" {
 		return fmt.Errorf("fedapay: secret_key required")
@@ -278,7 +253,6 @@ func (g *FedapayGateway) Refund(ctx context.Context, order paygate.Order, amount
 	if amount.LessThanOrEqual(decimal.Zero) {
 		return fmt.Errorf("fedapay: refund amount must be positive")
 	}
-	cents := amount.Mul(decimal.NewFromInt(100)).Round(0).IntPart()
 	var out struct {
 		V1Refund struct {
 			ID     json.Number `json:"id"`
@@ -286,7 +260,7 @@ func (g *FedapayGateway) Refund(ctx context.Context, order paygate.Order, amount
 		} `json:"v1/refund"`
 	}
 	return g.fedapayCall(ctx, http.MethodPost, "/transactions/"+url.PathEscape(txnID)+"/refunds",
-		map[string]any{"amount": cents}, &out)
+		map[string]any{"amount": paygate.MinorUnits(amount, order.Currency)}, &out)
 }
 
 func init() {

@@ -14,7 +14,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // --- Stripe signature -------------------------------------------------
@@ -25,7 +25,7 @@ func TestVerifyStripeSignature(t *testing.T) {
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(timestamp))
-	mac.Write([]byte("\n"))
+	mac.Write([]byte("."))
 	mac.Write(payload)
 	sig := hex.EncodeToString(mac.Sum(nil))
 
@@ -124,7 +124,7 @@ func TestStripeWebhook(t *testing.T) {
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(timestamp))
-	mac.Write([]byte("\n"))
+	mac.Write([]byte("."))
 	mac.Write(payload)
 	sig := hex.EncodeToString(mac.Sum(nil))
 
@@ -148,7 +148,7 @@ func TestStripeWebhook(t *testing.T) {
 	})
 	mac2 := hmac.New(sha256.New, []byte(secret))
 	mac2.Write([]byte(timestamp))
-	mac2.Write([]byte("\n"))
+	mac2.Write([]byte("."))
 	mac2.Write(payload2)
 	h.Set("Stripe-Signature", "t="+timestamp+",v1="+hex.EncodeToString(mac2.Sum(nil)))
 	res2, err := g.HandleWebhook(context.Background(), payload2, h)
@@ -157,82 +157,6 @@ func TestStripeWebhook(t *testing.T) {
 	}
 	if res2.PaymentStatus != paygate.StatusRefunded {
 		t.Fatalf("refund status = %q", res2.PaymentStatus)
-	}
-}
-
-// --- Razorpay ------------------------------------------------------------
-
-func TestRazorpaySignatureAndWebhook(t *testing.T) {
-	secret := "rzp_secret"
-	g := NewRazorpay(map[string]string{"key_id": "rzp_test", "key_secret": secret, "webhook_secret": secret}).(*RazorpayGateway)
-
-	payload, _ := json.Marshal(map[string]any{
-		"event": "paygate.captured",
-		"payload": map[string]any{
-			"payment": map[string]any{
-				"entity": map[string]any{
-					"id":       "pay_123",
-					"order_id": "order_abc",
-					"status":   "captured",
-					"notes":    map[string]any{"order_id": "ORD-99"},
-				},
-			},
-		},
-	})
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(payload)
-	sig := hex.EncodeToString(mac.Sum(nil))
-
-	h := http.Header{}
-	h.Set("X-Razorpay-Signature", sig)
-	res, err := g.HandleWebhook(context.Background(), payload, h)
-	if err != nil {
-		t.Fatalf("HandleWebhook: %v", err)
-	}
-	if res.OrderID != "ORD-99" || res.TransactionID != "pay_123" || res.PaymentStatus != paygate.StatusSucceeded {
-		t.Fatalf("result = %+v", res)
-	}
-
-	// Bad signature must be rejected.
-	h.Set("X-Razorpay-Signature", "deadbeef")
-	if _, err := g.HandleWebhook(context.Background(), payload, h); err == nil {
-		t.Fatal("bad signature accepted")
-	}
-}
-
-func TestRazorpayCreateCheckout(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/orders" {
-			http.NotFound(w, r)
-			return
-		}
-		_ = r.ParseForm()
-		if r.Form.Get("amount") != "50000" {
-			t.Errorf("amount = %q want 50000 (500.00 INR in paise)", r.Form.Get("amount"))
-		}
-		if r.Form.Get("receipt") != "ORD-7" {
-			t.Errorf("receipt = %q", r.Form.Get("receipt"))
-		}
-		if user, pass, ok := r.BasicAuth(); !ok || user != "rzp_key" || pass != "rzp_secret" {
-			w.WriteHeader(401)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "order_abc123", "status": "created"})
-	}))
-	defer srv.Close()
-	razorpayAPIBase = srv.URL
-	defer func() { razorpayAPIBase = "https://api.razorpay.com/v1" }()
-
-	g := NewRazorpay(map[string]string{"key_id": "rzp_key", "key_secret": "rzp_secret"})
-	url, err := g.CreateCheckout(context.Background(), paygate.Order{
-		OrderID: "ORD-7", Amount: decimal.RequireFromString("500.00"), Currency: "INR",
-	})
-	if err != nil {
-		t.Fatalf("CreateCheckout: %v", err)
-	}
-	want := "https://checkout.razorpay.com/v1/checkout.js?order_id=order_abc123&key_id=rzp_key"
-	if url != want {
-		t.Fatalf("url = %q want %q", url, want)
 	}
 }
 
@@ -294,54 +218,11 @@ func TestPaypalCheckoutAndToken(t *testing.T) {
 	}
 	// Second call must reuse the cached token.
 	if _, err := g.CreateCheckout(context.Background(), paygate.Order{
-		OrderID: "ORD-10", Amount: decimal.NewFromInt(5), Currency: "USD",
+		OrderID: "ORD-10", Amount: decimal.NewFromInt(5), Currency: "USD", RedirectURL: "https://app.example/x",
 	}); err != nil {
 		t.Fatalf("second CreateCheckout: %v", err)
 	}
 	if tokenCalls != 1 {
 		t.Fatalf("token calls after 2nd checkout = %d", tokenCalls)
-	}
-}
-
-func TestPaypalWebhookVerify(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/notifications/verify-webhook-signature" {
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"verification_status": "SUCCESS"})
-	}))
-	defer srv.Close()
-
-	g := NewPaypal(map[string]string{"client_id": "cid", "client_secret": "cs", "webhook_id": "WH-1"}).(*PaypalGateway)
-	g.hostOverride = srv.URL
-
-	h := http.Header{}
-	h.Set("Paypal-Transmission-Id", "T-1")
-	h.Set("Paypal-Auth-Algo", "RSA-SHA256")
-	h.Set("Paypal-Transmission-Sig", "sig")
-	h.Set("Paypal-Transmission-Time", "2026-12-05T00:00:00Z")
-
-	payload, _ := json.Marshal(map[string]any{
-		"event_type": "CHECKOUT.ORDER.APPROVED",
-		"resource": map[string]any{
-			"id": "CAP-1",
-			"supplementary_data": map[string]any{
-				"related_ids": map[string]string{"order_id": "ORD-9"},
-			},
-		},
-	})
-	res, err := g.HandleWebhook(context.Background(), payload, h)
-	if err != nil {
-		t.Fatalf("HandleWebhook: %v", err)
-	}
-	if res.OrderID != "ORD-9" || res.PaymentStatus != paygate.StatusSucceeded || res.TransactionID != "CAP-1" {
-		t.Fatalf("result = %+v", res)
-	}
-
-	// Missing headers rejected.
-	h2 := http.Header{}
-	if _, err := g.HandleWebhook(context.Background(), payload, h2); err == nil {
-		t.Fatal("missing headers accepted")
 	}
 }

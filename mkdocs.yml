@@ -1,0 +1,60 @@
+site_name: paygate
+site_description: One Go interface for 31 payment gateways
+site_url: https://mrmhthegreat.github.io/paygate/
+site_author: Hassaan Ahmad
+repo_url: https://github.com/mrmhthegreat/paygate
+repo_name: mrmhthegreat/paygate
+edit_uri: edit/main/docs/
+copyright: '&copy; 2026 Hassaan Ahmad &middot; <a href="mailto:mrmhthegreat@gmail.com">mrmhthegreat@gmail.com</a>'
+
+theme:
+  name: material
+  icon:
+    logo: material/credit-card-outline
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - content.tabs.link
+    - navigation.footer
+    - navigation.top
+    - search.suggest
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Webhooks: webhooks.md
+  - Refunds: refunds.md
+  - Using it in your project: integration.md
+  - Gateways: gateways.md
+  - Writing your own gateway: custom-gateways.md
+  - Upgrading: upgrading.md
+
+validation:
+  links:
+    anchors: warn
+    not_found: warn

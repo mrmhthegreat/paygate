@@ -14,7 +14,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -38,6 +38,7 @@ type VivaWalletGateway struct {
 	clientID     string // Smart Checkout OAuth client id
 	clientSecret string // Smart Checkout OAuth client secret
 	sourceCode   string // optional payment source code configured in the wallet
+	webhookKey   string // answers Viva's webhook URL verification
 	mode         string // "live" (default) or "demo"
 
 	// token caches the OAuth2 access token across calls.
@@ -54,6 +55,8 @@ type VivaWalletGateway struct {
 //	client_id      — Smart Checkout client id (Settings → API Access)
 //	client_secret  — Smart Checkout client secret
 //	source_code    — optional payment source code
+//	webhook_key    — key from GET /api/messages/config/token, returned when
+//	                 Viva verifies the webhook URL
 //	mode           — "live" (default) or "demo"
 func NewVivaWallet(settings map[string]string) paygate.PaymentGateway {
 	g := &VivaWalletGateway{mode: "live"}
@@ -61,8 +64,9 @@ func NewVivaWallet(settings map[string]string) paygate.PaymentGateway {
 		g.clientID = settings["client_id"]
 		g.clientSecret = settings["client_secret"]
 		g.sourceCode = settings["source_code"]
-		if m := settings["mode"]; m == "demo" || m == "live" {
-			g.mode = m
+		g.webhookKey = settings["webhook_key"]
+		if m := settings["mode"]; m == "demo" || m == "sandbox" {
+			g.mode = "demo" // Viva's name for its sandbox
 		}
 	}
 	return g
@@ -70,15 +74,14 @@ func NewVivaWallet(settings map[string]string) paygate.PaymentGateway {
 
 func (g *VivaWalletGateway) Name() string { return "vivawallet" }
 
-// Fields declares the settings this gateway needs, so hosts can render
-// their settings UI dynamically.
-func (g *VivaWalletGateway) Fields() []paygate.Field {
-	return []paygate.Field{
-		{Name: "client_id", Label: "Client ID"},
-		{Name: "client_secret", Label: "Client Secret", Secret: true},
-		{Name: "source_code", Label: "Source Code (optional)"},
-		{Name: "mode", Label: "Mode (live or demo)"},
+// WebhookChallenge answers the GET request with which Viva verifies a webhook
+// URL before activating it.
+func (g *VivaWalletGateway) WebhookChallenge() ([]byte, bool) {
+	if g.webhookKey == "" {
+		return nil, false
 	}
+	body, err := json.Marshal(map[string]string{"Key": g.webhookKey})
+	return body, err == nil
 }
 
 // vivaBases groups the per-environment API hosts.
@@ -111,9 +114,7 @@ func (g *VivaWalletGateway) bases() vivaBases {
 
 // vivaAmount converts a decimal amount to Viva's smallest unit (cents).
 func vivaAmount(amount decimal.Decimal) int64 {
-	cents := amount.Mul(decimal.NewFromInt(100)).Round(0)
-	f, _ := cents.Float64()
-	return int64(f + 0.5)
+	return amount.Shift(2).Round(0).IntPart()
 }
 
 // accessToken returns a cached OAuth2 token, requesting a new one when
@@ -139,7 +140,7 @@ func (g *VivaWalletGateway) accessToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return "", fmt.Errorf("vivawallet: token request failed: %w", err)
 	}
@@ -165,43 +166,43 @@ func (g *VivaWalletGateway) accessToken(ctx context.Context) (string, error) {
 }
 
 // vivaCall performs one authenticated JSON call against the Viva API.
-func (g *VivaWalletGateway) vivaCall(ctx context.Context, method, path string, in any, out any) ([]byte, error) {
+func (g *VivaWalletGateway) vivaCall(ctx context.Context, method, path string, in any, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		body = bytes.NewReader(b)
 	}
 	token, err := g.accessToken(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, g.bases().api+path, body)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
-		return nil, fmt.Errorf("vivawallet: http: %w", err)
+		return fmt.Errorf("vivawallet: http: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("vivawallet: API returned %s: %s",
+		return fmt.Errorf("vivawallet: API returned %s: %s",
 			resp.Status, truncate(string(respBody), 300))
 	}
 	if out != nil && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {
-			return nil, fmt.Errorf("vivawallet: decode response: %w", err)
+			return fmt.Errorf("vivawallet: decode response: %w", err)
 		}
 	}
-	return respBody, nil
+	return nil
 }
 
 // CreateCheckout creates a Smart Checkout payment order and returns the
@@ -210,22 +211,15 @@ func (g *VivaWalletGateway) vivaCall(ctx context.Context, method, path string, i
 //	POST /checkout/v2/orders
 //	  amount (cents), customerTrns, customer{email, fullName, requestLang},
 //	  merchantTrns = order id, sourceCode, preauth=false
-//	→ { orderCode, ErrorCode, ErrorText, Success }
+//	→ { orderCode }
 //
 // The customer is redirected to {checkoutBase}/web/checkout?ref={orderCode}.
 func (g *VivaWalletGateway) CreateCheckout(ctx context.Context, order paygate.Order) (string, error) {
 	if order.Amount.LessThanOrEqual(decimal.Zero) {
 		return "", fmt.Errorf("vivawallet: amount must be positive")
 	}
-	desc := order.Description
-	if desc == "" {
-		desc = "Order " + order.OrderID
-	}
-	// Keep customerTrns short: Viva displays it on the checkout page and
-	// rejects values longer than 100 characters.
-	if len(desc) > 100 {
-		desc = desc[:100]
-	}
+	// Viva shows this on the checkout page and limits its length.
+	desc := clip(firstNonEmpty(order.Description, "Order "+order.OrderID), 100)
 
 	payload := map[string]any{
 		"amount":       vivaAmount(order.Amount),
@@ -233,12 +227,15 @@ func (g *VivaWalletGateway) CreateCheckout(ctx context.Context, order paygate.Or
 		"merchantTrns": order.OrderID,
 		"preauth":      false,
 	}
-	customer := map[string]any{"requestLang": "en"}
+	customer := map[string]any{"requestLang": "en-GB"}
 	if order.CustomerEmail != "" {
 		customer["email"] = order.CustomerEmail
 	}
 	if order.CustomerName != "" {
 		customer["fullName"] = order.CustomerName
+	}
+	if order.CustomerPhone != "" {
+		customer["phone"] = order.CustomerPhone
 	}
 	payload["customer"] = customer
 	if g.sourceCode != "" {
@@ -246,44 +243,15 @@ func (g *VivaWalletGateway) CreateCheckout(ctx context.Context, order paygate.Or
 	}
 
 	var out struct {
-		OrderCode int64  `json:"orderCode"`
-		ErrorCode int    `json:"ErrorCode"`
-		ErrorText string `json:"ErrorText"`
-		Success   bool   `json:"Success"`
+		OrderCode flexString `json:"orderCode"`
 	}
-	if _, err := g.vivaCall(ctx, http.MethodPost, "/checkout/v2/orders", payload, &out); err != nil {
+	if err := g.vivaCall(ctx, http.MethodPost, "/checkout/v2/orders", payload, &out); err != nil {
 		return "", err
 	}
-	if !out.Success || out.ErrorCode != 0 {
-		return "", fmt.Errorf("vivawallet: order creation failed (code %d): %s",
-			out.ErrorCode, out.ErrorText)
-	}
-	if out.OrderCode == 0 {
+	if out.OrderCode == "" || out.OrderCode == "0" {
 		return "", fmt.Errorf("vivawallet: order response missing orderCode")
 	}
-	return fmt.Sprintf("%s/web/checkout?ref=%d", g.bases().checkout, out.OrderCode), nil
-}
-
-// vivaEvent is the subset of a payment webhook event we read. Viva sends
-// PascalCase field names; some integrations report camelCase, so both are
-// accepted when extracting values.
-type vivaEvent struct {
-	OrderID       string
-	TransactionID string
-	StatusID      string
-	EventTypeId   int64
-}
-
-// vivaPick reads a string field trying several key spellings.
-func vivaPick(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			if s, ok := v.(string); ok {
-				return s
-			}
-		}
-	}
-	return ""
+	return fmt.Sprintf("%s/web/checkout?ref=%s", g.bases().checkout, url.QueryEscape(string(out.OrderCode))), nil
 }
 
 // vivaStatus maps a Viva StatusId onto a paygate status.
@@ -291,12 +259,16 @@ func vivaPick(m map[string]any, keys ...string) string {
 //	F — payment successful
 //	A — payment pending
 //	E — error / payment failed
+//	X — cancelled
+//	R — refunded
 func vivaStatus(statusID string) string {
 	switch strings.ToUpper(statusID) {
 	case "F":
 		return paygate.StatusSucceeded
-	case "E":
+	case "E", "X":
 		return paygate.StatusFailed
+	case "R":
+		return paygate.StatusRefunded
 	default:
 		return paygate.StatusPending
 	}
@@ -312,72 +284,44 @@ func (g *VivaWalletGateway) HandleWebhook(ctx context.Context, payload []byte, h
 	if g.clientID == "" {
 		return paygate.OrderResult{}, fmt.Errorf("vivawallet: client_id not configured; cannot verify webhook")
 	}
-	var raw map[string]any
-	if err := json.Unmarshal(payload, &raw); err != nil {
+	type data struct{ TransactionID string }
+	var event struct {
+		EventTypeID int64
+		EventData   data
+		data        // tolerate a flat payload
+	}
+	// encoding/json matches names without regard to case.
+	if err := json.Unmarshal(payload, &event); err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("vivawallet: invalid webhook payload: %w", err)
 	}
-	event := vivaEvent{
-		OrderID:       vivaPick(raw, "OrderCode", "orderCode"),
-		TransactionID: vivaPick(raw, "TransactionId", "transactionId"),
-		StatusID:      vivaPick(raw, "StatusId", "statusId"),
-	}
-	if v, ok := raw["EventTypeId"].(float64); ok {
-		event.EventTypeId = int64(v)
+	id := firstNonEmpty(event.EventData.TransactionID, event.TransactionID)
+	if id == "" {
+		return paygate.OrderResult{}, fmt.Errorf("vivawallet: event %d has no transaction: %w", event.EventTypeID, paygate.ErrIgnored)
 	}
 
-	result := paygate.OrderResult{RawResponse: payload}
-
-	// Reversal events (EventTypeId 1797) mark the payment as refunded.
-	if event.EventTypeId == 1797 {
-		result.PaymentStatus = paygate.StatusRefunded
-		result.OrderID = event.OrderID
-		result.TransactionID = event.TransactionID
-		if event.TransactionID == "" {
-			return paygate.OrderResult{}, fmt.Errorf("vivawallet: reversal event missing TransactionId")
-		}
-		// Still confirm the order code through the API when possible.
-		var tx vivaTransaction
-		if _, err := g.vivaCall(ctx, http.MethodGet,
-			"/checkout/v2/transactions/"+url.PathEscape(event.TransactionID), nil, &tx); err != nil {
-			return paygate.OrderResult{}, fmt.Errorf("vivawallet: cannot verify reversal: %w", err)
-		}
-		if tx.OrderCode != "" {
-			result.OrderID = tx.OrderCode
-		}
-		return result, nil
+	var tx struct {
+		StatusID     string `json:"statusId"`
+		MerchantTrns string `json:"merchantTrns"` // our order id
 	}
-
-	if event.TransactionID == "" {
-		return paygate.OrderResult{}, fmt.Errorf("vivawallet: webhook event missing TransactionId; cannot verify")
-	}
-
-	// Trusted source of truth: the Retrieve Transaction API.
-	var tx vivaTransaction
-	if _, err := g.vivaCall(ctx, http.MethodGet,
-		"/checkout/v2/transactions/"+url.PathEscape(event.TransactionID), nil, &tx); err != nil {
+	if err := g.vivaCall(ctx, http.MethodGet,
+		"/checkout/v2/transactions/"+url.PathEscape(id), nil, &tx); err != nil {
 		return paygate.OrderResult{}, fmt.Errorf("vivawallet: cannot verify transaction: %w", err)
 	}
-	orderID := tx.OrderCode
-	if orderID == "" {
-		orderID = event.OrderID
+	if tx.MerchantTrns == "" {
+		return paygate.OrderResult{}, fmt.Errorf("vivawallet: transaction %s has no order id: %w", id, paygate.ErrIgnored)
 	}
 	status := vivaStatus(tx.StatusID)
-	if status == "" {
-		status = paygate.StatusPending
+	// A reversal is a finished transaction of its own.
+	if event.EventTypeID == vivaEventReversal && status == paygate.StatusSucceeded {
+		status = paygate.StatusRefunded
 	}
-	result.OrderID = orderID
-	result.TransactionID = event.TransactionID
-	result.PaymentStatus = status
-	return result, nil
+	return paygate.OrderResult{
+		OrderID: tx.MerchantTrns, PaymentStatus: status, TransactionID: id, RawResponse: payload,
+	}, nil
 }
 
-// vivaTransaction is the subset of the Retrieve Transaction response we
-// read. Field names are lowercase in the v2 API response.
-type vivaTransaction struct {
-	OrderCode string `json:"orderCode"`
-	StatusID  string `json:"statusId"`
-	Amount    int64  `json:"amount"`
-}
+// vivaEventReversal is the EventTypeId of "Transaction Reversal Created".
+const vivaEventReversal = 1797
 
 // Refund — this adapter does not issue Viva refunds. Refunds (full or
 // partial) can be issued from the Viva.com wallet dashboard (Wallet →
@@ -385,7 +329,7 @@ type vivaTransaction struct {
 // wallet configuration; returning an error keeps hosts from assuming a
 // refund happened.
 func (g *VivaWalletGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
-	return fmt.Errorf("vivawallet: refunds not supported by this adapter; issue them from the Viva.com dashboard")
+	return refundUnsupported("vivawallet")
 }
 
 func init() {

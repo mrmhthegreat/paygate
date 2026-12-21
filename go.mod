@@ -1,5 +1,5 @@
-module github.com/paygate-go/paygate
+module github.com/mrmhthegreat/paygate
 
-go 1.25.0
+go 1.21
 
 require github.com/shopspring/decimal v1.2.0

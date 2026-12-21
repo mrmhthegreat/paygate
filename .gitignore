@@ -1,0 +1,7 @@
+/site/
+/coverage.out
+*.test
+.env
+.DS_Store
+.idea/
+.vscode/

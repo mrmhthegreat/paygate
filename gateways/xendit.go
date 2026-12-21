@@ -13,7 +13,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
-	"github.com/paygate-go/paygate"
+	"github.com/mrmhthegreat/paygate"
 )
 
 // ============================================================
@@ -31,8 +31,8 @@ type XenditGateway struct {
 //
 // Settings keys:
 //
+//	api_key        — Xendit secret API key
 //	webhook_token  — Xendit webhook verification token
-//	enabled        — "1" / "0"
 func NewXendit(settings map[string]string) paygate.PaymentGateway {
 	g := &XenditGateway{}
 	if settings != nil {
@@ -49,7 +49,7 @@ var xenditAPIBase = "https://api.xendit.co"
 
 // xenditSupportedCurrencies is the API's supported-currency allow-list
 var xenditSupportedCurrencies = map[string]bool{
-	"IDR": true, "PHP": true, "USD": true, "SGD": true, "MYR": true,
+	"IDR": true, "MYR": true, "PHP": true, "SGD": true, "THB": true, "USD": true, "VND": true,
 }
 
 // xenditCall performs one basic-auth JSON REST call against the Xendit API
@@ -70,7 +70,7 @@ func (g *XenditGateway) xenditCall(ctx context.Context, method, path string, bod
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := sharedHTTPClient.Do(req)
+	resp, err := doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("xendit: http: %w", err)
 	}
@@ -112,15 +112,15 @@ func (g *XenditGateway) CreateCheckout(ctx context.Context, order paygate.Order)
 		PayerEmail         string          `json:"payer_email,omitempty"`
 		Description        string          `json:"description"`
 		Amount             json.RawMessage `json:"amount"`
-		CallbackURL        string          `json:"callback_url,omitempty"`
+		Currency           string          `json:"currency"`
 		SuccessRedirectURL string          `json:"success_redirect_url,omitempty"`
 		FailureRedirectURL string          `json:"failure_redirect_url,omitempty"`
 	}
 	payload.ExternalID = order.OrderID
 	payload.PayerEmail = order.CustomerEmail
-	payload.Description = "Payment for order " + order.OrderID
+	payload.Description = firstNonEmpty(order.Description, "Payment for order "+order.OrderID)
 	payload.Amount = json.RawMessage(order.Amount.String())
-	payload.CallbackURL = order.WebhookURL
+	payload.Currency = strings.ToUpper(order.Currency)
 	payload.SuccessRedirectURL = order.RedirectURL
 	payload.FailureRedirectURL = order.RedirectURL
 
@@ -167,10 +167,13 @@ func (g *XenditGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 	// non-terminal status (PENDING etc.) stays pending.
 	status := paygate.StatusPending
 	switch body.Status {
-	case "PAID":
+	case "PAID", "SETTLED":
 		status = paygate.StatusSucceeded
 	case "EXPIRED":
 		status = paygate.StatusFailed
+	}
+	if body.ExternalID == "" {
+		return paygate.OrderResult{}, fmt.Errorf("xendit: event has no external_id: %w", paygate.ErrIgnored)
 	}
 	return paygate.OrderResult{
 		OrderID:       body.ExternalID,
@@ -180,9 +183,8 @@ func (g *XenditGateway) HandleWebhook(ctx context.Context, payload []byte, heade
 	}, nil
 }
 
-// XenditController — implemented per Xendit's documented API:
-// POST /refunds {payment_request_id|invoice_id, amount, currency,
-// external_id, reason} with the same Basic auth as XenditService.
+// Refund issues a refund: POST /refunds {invoice_id | payment_request_id,
+// amount, currency, reference_id, reason}. A zero amount refunds everything.
 func (g *XenditGateway) Refund(ctx context.Context, order paygate.Order, amount decimal.Decimal) error {
 	if g.apiKey == "" {
 		return fmt.Errorf("xendit: api_key required")
@@ -200,20 +202,20 @@ func (g *XenditGateway) Refund(ctx context.Context, order paygate.Order, amount 
 		PaymentRequestID *string         `json:"payment_request_id,omitempty"`
 		Amount           json.RawMessage `json:"amount,omitempty"`
 		Currency         string          `json:"currency,omitempty"`
-		ExternalID       string          `json:"external_id,omitempty"`
+		ReferenceID      string          `json:"reference_id,omitempty"`
 		Reason           string          `json:"reason,omitempty"`
 	}
-	if strings.HasPrefix(paymentRef, "invo") {
-		body.InvoiceID = &paymentRef
-	} else {
+	if strings.HasPrefix(paymentRef, "pr-") {
 		body.PaymentRequestID = &paymentRef
+	} else {
+		body.InvoiceID = &paymentRef
 	}
 	if amount.GreaterThan(decimal.Zero) {
 		body.Amount = json.RawMessage(amount.String())
 	}
 	body.Currency = order.Currency
-	body.ExternalID = order.OrderID
-	body.Reason = "refund"
+	body.ReferenceID = "refund-" + randomHex(12)
+	body.Reason = "REQUESTED_BY_CUSTOMER"
 
 	var out struct {
 		ID     string `json:"id"`
@@ -222,7 +224,10 @@ func (g *XenditGateway) Refund(ctx context.Context, order paygate.Order, amount 
 	if err := g.xenditCall(ctx, http.MethodPost, "/refunds", &body, &out); err != nil {
 		return err
 	}
-	if out.ID == "" && out.Status == "" {
+	if out.Status == "FAILED" {
+		return fmt.Errorf("xendit: refund failed")
+	}
+	if out.ID == "" {
 		return fmt.Errorf("xendit: refund response missing refund id")
 	}
 	return nil
@@ -235,16 +240,14 @@ func (g *XenditGateway) xenditInvoiceIDForOrder(ctx context.Context, orderID str
 	if orderID == "" {
 		return ""
 	}
-	var out struct {
-		Data []struct {
-			ID         string `json:"id"`
-			ExternalID string `json:"external_id"`
-		} `json:"data"`
+	var out []struct {
+		ID         string `json:"id"`
+		ExternalID string `json:"external_id"`
 	}
 	if err := g.xenditCall(ctx, http.MethodGet, "/v2/invoices?external_id="+url.QueryEscape(orderID), nil, &out); err != nil {
 		return ""
 	}
-	for _, inv := range out.Data {
+	for _, inv := range out {
 		if inv.ExternalID == orderID {
 			return inv.ID
 		}
